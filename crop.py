@@ -1,22 +1,14 @@
-"""
-Zone cropping from game frames.
-Card crops are done manually and already live in data/crops/cards/.
-"""
-
 import random
 from collections import Counter
 from pathlib import Path
 
 import cv2
 import matplotlib.pyplot as plt
+from PIL import Image
 
 
 def crop_data(df, raw_dir, crops_dir, zones, rotate):
-    """
-    Crop 5 fixed zones (player1–4 + center) from every game frame.
-    Player2 and Player4 are rotated to orient cards upright.
-    Saves: crops_dir/<zone>/<image_id>.png
-    """
+    """Crop 5 fixed zones from every game frame. Saves to crops_dir/<zone>/<id>.png"""
     for zone in zones:
         (crops_dir / zone).mkdir(parents=True, exist_ok=True)
 
@@ -26,7 +18,7 @@ def crop_data(df, raw_dir, crops_dir, zones, rotate):
             p = raw_dir / f"{image_id}{ext}"
             if p.exists(): break
         else:
-            print(f"[skip] {image_id}"); continue
+            continue
 
         img = cv2.imread(str(p))
         if img is None: continue
@@ -41,14 +33,10 @@ def crop_data(df, raw_dir, crops_dir, zones, rotate):
             counts[zone] += 1
 
     print("Crops per zone:", dict(counts))
-    return counts
 
 
 def crop_preview(df, raw_dir, crops_dir, zones, rotate, image_id=None):
-    """
-    Show zone boxes on a full frame + the 5 resulting crops side by side.
-    Picks a random frame if image_id is not provided.
-    """
+    """Show zone boxes on a full frame + 5 crops."""
     if image_id is None:
         image_id = str(random.choice(df["image_id"].tolist()))
 
@@ -58,7 +46,7 @@ def crop_preview(df, raw_dir, crops_dir, zones, rotate, image_id=None):
 
     img = cv2.cvtColor(cv2.imread(str(p)), cv2.COLOR_BGR2RGB)
     fig, axes = plt.subplots(1, 6, figsize=(22, 4))
-    fig.suptitle(f"Zone preview: {image_id}", fontsize=12)
+    fig.suptitle(f"Zone preview: {image_id}")
 
     vis    = img.copy()
     colors = dict(player1=(0,255,0), player2=(255,0,0), player3=(0,0,255),
@@ -80,34 +68,21 @@ def crop_preview(df, raw_dir, crops_dir, zones, rotate, image_id=None):
 
 
 def cards_preview(crops_dir, n=8):
-    """
-    Show n random card crops from crops_dir/cards/.
-    Cards are assumed to already be cropped manually.
-    """
+    """Show n random card crops from crops_dir/cards/."""
     cards_dir  = Path(crops_dir) / "cards"
     candidates = sorted(cards_dir.glob("*.png"))
     if not candidates:
-        print(f"[warn] no card crops found in {cards_dir}"); return
+        print(f"[warn] no card crops in {cards_dir}"); return
 
     chosen = random.sample(candidates, min(n, len(candidates)))
-    cols   = min(n, 8)
-    rows   = (len(chosen) + cols - 1) // cols
-    fig, axes = plt.subplots(rows, cols, figsize=(2.5 * cols, 3.5 * rows))
-    axes = [axes] if rows == 1 and cols == 1 else \
-           list(axes) if rows == 1 else \
-           [ax for row in axes for ax in row]
+    fig, axes = plt.subplots(1, len(chosen), figsize=(2.5 * len(chosen), 4))
+    if len(chosen) == 1: axes = [axes]
 
-    for ax, img_path in zip(axes, chosen):
-        img = cv2.imread(str(img_path), cv2.IMREAD_UNCHANGED)
-        if img is None: ax.axis("off"); continue
-        if img.shape[2] == 4:
-            img = cv2.cvtColor(img, cv2.COLOR_BGRA2RGBA)
-        else:
-            img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-        ax.imshow(img); ax.set_title(img_path.stem, fontsize=7); ax.axis("off")
+    for ax, p in zip(axes, chosen):
+        img = cv2.imread(str(p), cv2.IMREAD_UNCHANGED)
+        if img.shape[2] == 4: img = cv2.cvtColor(img, cv2.COLOR_BGRA2RGBA)
+        else:                  img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        ax.imshow(img); ax.set_title(p.stem, fontsize=7); ax.axis("off")
 
-    for ax in axes[len(chosen):]:
-        ax.axis("off")
-
-    plt.suptitle(f"Card crops — {len(candidates)} total", fontsize=11)
+    plt.suptitle(f"Card crops — {len(candidates)} total")
     plt.tight_layout(); plt.show()

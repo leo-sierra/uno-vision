@@ -1,24 +1,3 @@
-"""
-Synthetic zone image generator.
-
-Outputs:
-  synthetic_dir/<kind>/<id>.png   — composite zone image
-  synthetic_dir/synthetic.csv     — labels in train.csv format
-
-synthetic.csv columns (same as train.csv):
-  image_id        — e.g. "SINGLE/00001"  (kind prefix → curriculum tag)
-  center_card     — always EMPTY (synthetic images are player-zone crops)
-  active_player   — always p1  (placeholder)
-  player_1_cards  — semicolon-separated card names, or EMPTY
-  player_2_cards  — always EMPTY
-  player_3_cards  — always EMPTY
-  player_4_cards  — always EMPTY
-
-Overlap constraint: cards placed so that
-  intersection / min(area1, area2) ≤ max_overlap_ratio  (default 0.8)
-Up to max_tries random positions are attempted per card.
-"""
-
 import math
 import random
 from collections import Counter
@@ -29,17 +8,18 @@ import numpy as np
 import matplotlib.pyplot as plt
 import pandas as pd
 import torch
-from PIL import Image, ImageFilter
+from PIL import Image, ImageEnhance, ImageFilter
 
 
 CARD_W, CARD_H = 350, 540
+
 CSV_COLUMNS = [
     "image_id", "center_card", "active_player",
     "player_1_cards", "player_2_cards", "player_3_cards", "player_4_cards",
 ]
 
 
-# ── Background pool ───────────────────────────────────────────────────────────
+# ── Helpers ───────────────────────────────────────────────────────────────────
 
 def _parse(cell):
     if pd.isna(cell): return []
@@ -48,115 +28,110 @@ def _parse(cell):
 
 
 def build_background_pools(df, crops_dir, player_cols):
-    """
-    Collect EMPTY player zone crops as backgrounds, split by background type.
-    Returns (clean_paths, noisy_paths).
-    Run crop_data first.
-    """
-    clean_paths, noisy_paths = [], []
+    """Collect EMPTY player zone crops as backgrounds. Returns (clean, noisy) path lists."""
+    clean, noisy = [], []
     crops_dir = Path(crops_dir)
-
     for _, row in df.iterrows():
-        iid   = str(row["image_id"])
-        noisy = iid.startswith("L10009")
+        iid = str(row["image_id"])
         for i, col in enumerate(player_cols, 1):
             if not _parse(row[col]):
                 p = crops_dir / f"player{i}" / f"{iid}.png"
                 if p.exists():
-                    (noisy_paths if noisy else clean_paths).append(p)
+                    (noisy if iid.startswith("L10009") else clean).append(p)
+    print(f"Backgrounds — clean: {len(clean)}  noisy: {len(noisy)}")
+    return clean, noisy
 
-    print(f"Background pools — clean: {len(clean_paths)}  noisy: {len(noisy_paths)}")
-    return clean_paths, noisy_paths
+
+# ── Card augmentation (applied per card before pasting) ───────────────────────
+
+def _persp_warp(card_pil, strength, rng):
+    """Random perspective distortion. Works on RGBA."""
+    img    = np.array(card_pil)
+    h, w   = img.shape[:2]
+    d      = max(1, int(min(w, h) * strength))
+    src    = np.float32([[0,0],[w,0],[w,h],[0,h]])
+    dst    = np.float32([
+        [rng.randint(0,d),   rng.randint(0,d)],
+        [w-rng.randint(0,d), rng.randint(0,d)],
+        [w-rng.randint(0,d), h-rng.randint(0,d)],
+        [rng.randint(0,d),   h-rng.randint(0,d)],
+    ])
+    M = cv2.getPerspectiveTransform(src, dst)
+    return Image.fromarray(cv2.warpPerspective(img, M, (w, h)))
 
 
-# ── Overlap helpers ───────────────────────────────────────────────────────────
+def _color_jitter(card_pil, rng):
+    """Brightness/contrast/saturation jitter. Preserves alpha channel."""
+    rgb = card_pil.convert("RGB")
+    rgb = ImageEnhance.Brightness(rgb).enhance(rng.uniform(0.7, 1.3))
+    rgb = ImageEnhance.Contrast(rgb).enhance(rng.uniform(0.8, 1.2))
+    rgb = ImageEnhance.Color(rgb).enhance(rng.uniform(0.7, 1.3))
+    out = rgb.convert("RGBA")
+    out.putalpha(card_pil.split()[3])
+    return out
 
-def _overlap_ratio(box1, box2):
-    """
-    Fraction of intersection over the smaller box's area.
-    Boxes: (x1, y1, x2, y2).
-    Returns 0.0 if boxes do not intersect.
-    """
-    ix1 = max(box1[0], box2[0]); iy1 = max(box1[1], box2[1])
-    ix2 = min(box1[2], box2[2]); iy2 = min(box1[3], box2[3])
-    if ix2 <= ix1 or iy2 <= iy1:
-        return 0.0
-    inter = (ix2 - ix1) * (iy2 - iy1)
-    a1    = (box1[2]-box1[0]) * (box1[3]-box1[1])
-    a2    = (box2[2]-box2[0]) * (box2[3]-box2[1])
+
+# ── Overlap check ─────────────────────────────────────────────────────────────
+
+def _overlap(b1, b2):
+    """intersection / min(area1, area2). Boxes: (x1,y1,x2,y2)."""
+    ix1 = max(b1[0],b2[0]); iy1 = max(b1[1],b2[1])
+    ix2 = min(b1[2],b2[2]); iy2 = min(b1[3],b2[3])
+    if ix2 <= ix1 or iy2 <= iy1: return 0.0
+    inter = (ix2-ix1)*(iy2-iy1)
+    a1 = (b1[2]-b1[0])*(b1[3]-b1[1]); a2 = (b2[2]-b2[0])*(b2[3]-b2[1])
     return inter / max(1, min(a1, a2))
 
 
-def _rotated_size(w, h, angle_deg):
-    """Bounding box size of a wxh rectangle rotated by angle_deg degrees."""
-    a  = abs(math.radians(angle_deg))
-    rw = int(w * abs(math.cos(a)) + h * abs(math.sin(a))) + 2
-    rh = int(w * abs(math.sin(a)) + h * abs(math.cos(a))) + 2
-    return rw, rh
+def _rotated_size(w, h, deg):
+    a = abs(math.radians(deg))
+    return int(w*abs(math.cos(a)) + h*abs(math.sin(a))) + 2, \
+           int(w*abs(math.sin(a)) + h*abs(math.cos(a))) + 2
 
 
-def _find_position(bW, bH, cW, cH, placed_boxes,
-                   max_overlap=0.8, max_tries=30, rng=None):
-    """
-    Find (px, py) for a cWxcH card inside a bWxbH zone.
-    Retries up to max_tries times to satisfy the overlap constraint.
-    Returns (px, py, bounding_box) — bounding_box may still overlap if
-    no valid position was found after max_tries.
-    """
-    px = py = 0
+def _find_pos(bW, bH, cW, cH, placed, max_overlap, max_tries, rng):
     for _ in range(max_tries):
-        px = rng.randint(0, max(0, bW - cW))
-        py = rng.randint(0, max(0, bH - cH))
-        new_box = (px, py, px + cW, py + cH)
-        if all(_overlap_ratio(new_box, b) <= max_overlap for b in placed_boxes):
-            return px, py, new_box
-    # fallback: accept the last tried position
-    return px, py, (px, py, px + cW, py + cH)
+        px = rng.randint(0, max(0, bW-cW))
+        py = rng.randint(0, max(0, bH-cH))
+        box = (px, py, px+cW, py+cH)
+        if all(_overlap(box, b) <= max_overlap for b in placed):
+            return px, py, box
+    return px, py, (px, py, px+cW, py+cH)
 
 
-# ── Card compositing ──────────────────────────────────────────────────────────
+# ── Paste ─────────────────────────────────────────────────────────────────────
 
-def _paste_card(bg_pil, card_pil, position, angle=0):
-    """Paste one RGBA card onto an RGB background PIL image."""
+def _paste(bg_pil, card_pil, px, py, angle):
     card = card_pil.copy()
     if angle != 0:
-        card = card.rotate(angle, expand=True, fillcolor=(0, 0, 0, 0))
+        card = card.rotate(angle, expand=True, fillcolor=(0,0,0,0))
     mask   = card.split()[3].filter(ImageFilter.GaussianBlur(1))
     bW, bH = bg_pil.size
     cW, cH = card.size
-    px = max(-cW * 3 // 10, min(position[0], bW - cW * 7 // 10))
-    py = max(-cH * 3 // 10, min(position[1], bH - cH * 7 // 10))
+    px = max(-cW//3, min(px, bW - 2*cW//3))
+    py = max(-cH//3, min(py, bH - 2*cH//3))
     result = bg_pil.copy()
     result.paste(card.convert("RGB"), (px, py), mask)
     return result
 
 
-# ── Synthetic dataset generation ──────────────────────────────────────────────
+# ── Generate ──────────────────────────────────────────────────────────────────
 
-def generate_synthetic(cards_dir, output_dir,
-                        class_to_idx, card_classes,
+def generate_synthetic(cards_dir, output_dir, class_to_idx, card_classes,
                         clean_bg_paths=None, noisy_bg_paths=None,
-                        n_per_kind=None,
-                        max_angle=10,
-                        max_overlap=0.8,
-                        max_tries=30,
-                        seed=42):
+                        n_per_kind=None, max_angle=10, max_overlap=0.8,
+                        max_tries=30, persp_strength=0.07, seed=42):
     """
-    Generate synthetic zone images and write synthetic.csv.
-
-    cards_dir      — crops/cards/*.png  (RGBA cards, native size)
-    clean_bg_paths — from build_background_pools() or None
-    noisy_bg_paths — from build_background_pools() or None
-    n_per_kind     — how many images per curriculum kind
-    max_overlap    — max allowed overlap ratio between cards (0-1)
-    max_tries      — position sampling attempts per card before giving up
+    Generate synthetic zone images. Card augmentation (perspective warp +
+    colour jitter) is applied per card before pasting.
+    Writes output_dir/synthetic.csv and output_dir/<kind>/<id>.png
     """
     if n_per_kind is None:
         n_per_kind = {
-            "SINGLE":       600, "SINGLE_NOISE": 600,
-            "DOUBLE":       400, "DOUBLE_NOISE": 400,
-            "TRIPLE":       250, "TRIPLE_NOISE": 250,
-            "QUAD":         150,
+            "SINGLE": 600, "SINGLE_NOISE": 600,
+            "DOUBLE": 400, "DOUBLE_NOISE": 400,
+            "TRIPLE": 250, "TRIPLE_NOISE": 250,
+            "QUAD":   150,
         }
 
     clean_bg_paths = list(clean_bg_paths or [])
@@ -165,63 +140,61 @@ def generate_synthetic(cards_dir, output_dir,
     cards_dir      = Path(cards_dir)
 
     # load card images once
-    card_cache = {}
+    cache = {}
     for p in sorted(cards_dir.glob("*.png")):
         img = cv2.imread(str(p), cv2.IMREAD_UNCHANGED)
         if img is None: continue
-        arr = cv2.cvtColor(img, cv2.COLOR_BGRA2RGBA if img.shape[2] == 4
+        arr = cv2.cvtColor(img, cv2.COLOR_BGRA2RGBA if img.shape[2]==4
                            else cv2.COLOR_BGR2RGBA)
-        card_cache[p.stem] = Image.fromarray(arr)
+        cache[p.stem] = Image.fromarray(arr)
 
-    if not card_cache:
+    if not cache:
         print("[warn] no card crops — add cards to crops/cards/"); return
 
     kind_spec = {
-        "SINGLE":       (1, False, clean_bg_paths),
-        "SINGLE_NOISE": (1, True,  noisy_bg_paths),
-        "DOUBLE":       (2, False, clean_bg_paths),
-        "DOUBLE_NOISE": (2, True,  noisy_bg_paths),
-        "TRIPLE":       (3, False, clean_bg_paths),
-        "TRIPLE_NOISE": (3, True,  noisy_bg_paths),
-        "QUAD":         (4, False, clean_bg_paths),
+        "SINGLE":       (1, clean_bg_paths),
+        "SINGLE_NOISE": (1, noisy_bg_paths),
+        "DOUBLE":       (2, clean_bg_paths),
+        "DOUBLE_NOISE": (2, noisy_bg_paths),
+        "TRIPLE":       (3, clean_bg_paths),
+        "TRIPLE_NOISE": (3, noisy_bg_paths),
+        "QUAD":         (4, clean_bg_paths),
     }
 
     rng  = random.Random(seed)
-    rows = []   # accumulate CSV rows
+    rows = []
 
-    for kind, (n_cards, noisy, bg_pool) in kind_spec.items():
+    for kind, (n_cards, bg_pool) in kind_spec.items():
         n = n_per_kind.get(kind, 0)
         if n == 0: continue
         if not bg_pool:
-            print(f"  [skip] {kind} — no backgrounds available"); continue
+            print(f"  [skip] {kind} — no backgrounds"); continue
 
         (output_dir / kind).mkdir(parents=True, exist_ok=True)
 
         for i in range(n):
-            bg_cv = cv2.imread(str(rng.choice(bg_pool)))
+            bg_cv  = cv2.imread(str(rng.choice(bg_pool)))
             if bg_cv is None: continue
             bg_pil = Image.fromarray(cv2.cvtColor(bg_cv, cv2.COLOR_BGR2RGB))
             bW, bH = bg_pil.size
 
-            chosen_names  = rng.sample(list(card_cache), min(n_cards, len(card_cache)))
-            composite     = bg_pil
-            placed_boxes  = []
+            chosen    = rng.sample(list(cache), min(n_cards, len(cache)))
+            composite = bg_pil
+            placed    = []
 
-            for card_name in chosen_names:
-                angle  = rng.uniform(-max_angle, max_angle) if max_angle > 0 else 0
+            for name in chosen:
+                # augment card: perspective warp + colour jitter
+                card  = _persp_warp(cache[name], persp_strength, rng)
+                card  = _color_jitter(card, rng)
+                angle = rng.uniform(-max_angle, max_angle) if max_angle else 0
                 cW, cH = _rotated_size(CARD_W, CARD_H, angle)
-
-                px, py, box = _find_position(
-                    bW, bH, cW, cH, placed_boxes,
-                    max_overlap=max_overlap, max_tries=max_tries, rng=rng,
-                )
-                placed_boxes.append(box)
-                composite = _paste_card(composite, card_cache[card_name], (px, py), angle)
+                px, py, box = _find_pos(bW, bH, cW, cH, placed, max_overlap, max_tries, rng)
+                placed.append(box)
+                composite = _paste(composite, card, px, py, angle)
 
             img_id = f"{i:05d}"
             composite.save(str(output_dir / kind / f"{img_id}.png"))
-
-            cards_str = ";".join(chosen_names) if chosen_names else "EMPTY"
+            cards_str = ";".join(chosen) if chosen else "EMPTY"
             rows.append({
                 "image_id":       f"{kind}/{img_id}",
                 "center_card":    "EMPTY",
@@ -232,44 +205,40 @@ def generate_synthetic(cards_dir, output_dir,
                 "player_4_cards": "EMPTY",
             })
 
-        print(f"  {kind}: {n} images  (bg: {bW}×{bH})")
+        print(f"  {kind}: {n} images")
 
-    # write CSV
     csv_path = output_dir / "synthetic.csv"
     pd.DataFrame(rows, columns=CSV_COLUMNS).to_csv(csv_path, index=False)
     print(f"\nWrote {len(rows)} rows → {csv_path}")
 
 
-# ── Load synthetic samples ────────────────────────────────────────────────────
+# ── Load ─────────────────────────────────────────────────────────────────────
 
-def load_synthetic_samples(synthetic_dir, class_to_idx, num_classes, size = None):
+def load_synthetic_samples(synthetic_dir, class_to_idx, num_classes, size=None):
     """
     Read synthetic.csv and return (img_path, kind_tag, multi_hot, weight).
-    kind_tag is extracted from the image_id prefix (e.g. 'SINGLE/00001' → 'SINGLE').
+    size — if given, randomly sample this many rows from the CSV.
     """
     synthetic_dir = Path(synthetic_dir)
     csv_path      = synthetic_dir / "synthetic.csv"
-
     if not csv_path.exists():
-        print(f"[warn] {csv_path} not found — run generate_synthetic first")
-        return []
+        print(f"[warn] {csv_path} not found"); return []
 
     df        = pd.read_csv(csv_path)
-    card_freq = Counter()
+    if size is not None and size < len(df):
+        df = df.sample(size, random_state=42).reset_index(drop=True)
 
-    # first pass: count frequencies for weighting
-    raw = []
+    card_freq = Counter()
+    raw       = []
     for _, row in df.iterrows():
         img_id   = str(row["image_id"])
-        kind_tag = img_id.split("/")[0]          # 'SINGLE/00001' → 'SINGLE'
+        kind_tag = img_id.split("/")[0]
         img_path = synthetic_dir / f"{img_id}.png"
         if not img_path.exists(): continue
-
-        cards = _parse(row["player_1_cards"])    # all synthetic cards live here
+        cards = _parse(row["player_1_cards"])
         raw.append((img_path, kind_tag, cards))
         for c in cards: card_freq[c] += 1
 
-    # second pass: build tensors + weights
     samples = []
     for img_path, kind_tag, cards in raw:
         mh = torch.zeros(num_classes, dtype=torch.float32)
@@ -279,36 +248,27 @@ def load_synthetic_samples(synthetic_dir, class_to_idx, num_classes, size = None
             if cards else 1.0
         samples.append((img_path, kind_tag, mh, w))
 
-    # at the end, before return:
-    if size is not None and size < len(samples):
-        samples = random.sample(samples, size)
-
-    print(f"Loaded {len(samples)} synthetic samples from {csv_path}")
+    print(f"Loaded {len(samples)} synthetic samples")
     return samples
 
 
 # ── Preview ───────────────────────────────────────────────────────────────────
 
-def synthetic_preview(synthetic_dir, class_to_idx=None, n=6):
-    """Show n random synthetic images with their card labels from synthetic.csv."""
+def synthetic_preview(synthetic_dir, n=6):
+    """Show n random synthetic images with labels from synthetic.csv."""
     synthetic_dir = Path(synthetic_dir)
     csv_path      = synthetic_dir / "synthetic.csv"
-
     if not csv_path.exists():
         print("[warn] synthetic.csv not found"); return
 
-    df      = pd.read_csv(csv_path).sample(min(n, len(pd.read_csv(csv_path))))
-    fig, axes = plt.subplots(1, len(df), figsize=(4 * len(df), 4))
+    df      = pd.read_csv(csv_path).sample(min(n, len(pd.read_csv(csv_path))), random_state=0)
+    fig, axes = plt.subplots(1, len(df), figsize=(4*len(df), 4))
     if len(df) == 1: axes = [axes]
 
     for ax, (_, row) in zip(axes, df.iterrows()):
-        img_path = synthetic_dir / f"{row['image_id']}.png"
-        if img_path.exists():
-            ax.imshow(Image.open(img_path).convert("RGB"))
-        cards = row["player_1_cards"]
-        kind  = str(row["image_id"]).split("/")[0]
-        ax.set_title(f"{kind}\n{cards}", fontsize=8)
+        img_p = synthetic_dir / f"{row['image_id']}.png"
+        if img_p.exists(): ax.imshow(Image.open(img_p).convert("RGB"))
+        ax.set_title(f"{row['image_id'].split('/')[0]}\n{row['player_1_cards']}", fontsize=8)
         ax.axis("off")
 
-    plt.suptitle("Synthetic zone images", fontsize=11)
-    plt.tight_layout(); plt.show()
+    plt.suptitle("Synthetic samples"); plt.tight_layout(); plt.show()

@@ -1,124 +1,170 @@
-"""
-Active player detection via marker token.
-
-Detects the position of the marker token in the full game frame,
-then maps the position to the corresponding player zone.
-
-Background detection:
-  - Grey/white table → look for black token (dark blob)
-  - Complex/coloured table → look for yellow token (HSV masking)
-"""
-
 import cv2
 import numpy as np
+import matplotlib.pyplot as plt
 import os
+#from pathlib import Path
 
+"""
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TRAIN_DIR = os.path.join(BASE_DIR, "train_images")
+TEST_DIR = os.path.join(BASE_DIR, "test_images")
+REF_DIR = os.path.join(BASE_DIR, "reference_images")
+"""
 
-def token_searching(image_path):
+#"""
+def token_searching(image):
     """
-    Detect the active player from a full game frame.
-
-    Parameters
-    ----------
-    image_path : str or Path
-        Path to the raw game frame image.
-
-    Returns
-    -------
-    'p1' | 'p2' | 'p3' | 'p4' | None
+    image_path = os.path.join(TEST_DIR, image)
+    if not os.path.exists(image_path):
+        print(f"Error : the image '{image}' doesn't exist")
+        return
     """
-    coords = detect_form(str(image_path))
-    if coords is None:
+    token = detect_form(image)
+    if token:
+        cx, cy = token
+        active_player = "Unknown"
+        if cx > 850 and cy > 1800:
+            active_player = "p1"
+        elif cx > 2950 and cy < 1800:
+            active_player = "p2"
+        elif cx < 2950 and cy < 750:
+            active_player = "p3"
+        elif cx < 850 and cy > 750:
+            active_player = "p4"
+
+        #debug
+        """
+        img_bgr = cv2.imread(str(image_path))
+        
+        # On dessine le point (en rouge BGR : 0, 0, 255)
+        cv2.circle(img_bgr, (cx, cy), 50, (0, 0, 255), -1) 
+
+
+        # Ligne verticale X = 2950 (Limite J2/J3)
+        cv2.line(img_bgr, (2950, 0), (2950, 1800), (255, 255, 0), 10)
+        # Ligne verticale X = 1000 (Limite J4/J1)
+        cv2.line(img_bgr, (1000, 750), (1000, 2662), (255, 255, 0), 10)
+        # Ligne horizontale Y = 750 (Limite J3/J4)
+        cv2.line(img_bgr, (0, 750), (2950, 750), (255, 255, 0), 10)
+        # Ligne horizontale Y = 1800 (Limite J2/J1)
+        cv2.line(img_bgr, (1000, 1800), (4000, 1800), (255, 255, 0), 10)
+        
+        # Conversion pour l'affichage Matplotlib
+        img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+        
+        plt.figure(figsize=(10, 8))
+        plt.imshow(img_rgb)
+        plt.title(f"Barycentre détecté : ({cx}, {cy})")
+        plt.axis('off')
+        plt.show()
+        #"""
+        return active_player
+    else:
+        print("No token detected")
         return None
 
-    cx, cy = coords
-    if   cx > 850  and cy > 1800: return "p1"
-    elif cx > 2950 and cy < 1800: return "p2"
-    elif cx < 2950 and cy < 750:  return "p3"
-    elif cx < 850  and cy > 750:  return "p4"
-    return None
+#"""
 
 
-# ── Internal helpers ──────────────────────────────────────────────────────────
+
 
 def detect_form(image_path):
-    """Dispatch to the correct detector based on background colour."""
     if not os.path.exists(image_path):
-        print(f"[player] file not found: {image_path}")
+        print(f"Error : The file {image_path} doesn't exist")
         return None
-
-    image = cv2.imread(image_path)
-    if image is None:
-        return None
-
-    mean_bgr  = cv2.mean(image)[:3]
-    is_white  = all(c > 200 for c in mean_bgr)
-    return black_token(image) if is_white else yellow_token(image)
+    image = cv2.imread(str(image_path))
+    
+    # First we determine which backgound it is
+    mean_color_bgr = cv2.mean(image)[:3]
+    is_white_bg = all(c > 200 for c in mean_color_bgr)
+    if is_white_bg:
+        coords = black_token(image)
+    else:
+        coords = yellow_token(image)
+    return coords
 
 
 def black_token(image):
-    """
-    Detect the dark rectangular marker token on a plain white/grey background.
-    Finds the largest dark contour and returns its centroid.
-    """
-    gray      = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    _, thresh = cv2.threshold(gray, 133, 255, cv2.THRESH_BINARY_INV)
-    contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    gray_image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    _, threshold = cv2.threshold(gray_image, 133, 255, cv2.THRESH_BINARY_INV)
 
+    # debug
+    """
+    plt.imshow(thresh, cmap='gray')
+    plt.title("Visualisation du Threshold (Noir et Blanc)")
+    plt.show()
+    #"""
+    
+    contours, _ = cv2.findContours(threshold, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    
     if not contours:
         return None
 
-    biggest = max(contours, key=cv2.contourArea)
-    M = cv2.moments(biggest)
-    if M["m00"] == 0:
-        return None
-    return (int(M["m10"] / M["m00"]), int(M["m01"] / M["m00"]))
+    biggest_contour = max(contours, key=cv2.contourArea)
+    M = cv2.moments(biggest_contour)
+    if M["m00"] != 0:
+        center_x = int(M["m10"] / M["m00"])
+        center_y = int(M["m01"] / M["m00"])
+        return (center_x, center_y)
+    return None
 
 
 def yellow_token(image):
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    low_yellow = np.array([20, 100, 100])
+    high_yellow = np.array([27, 255, 255])
+    mask = cv2.inRange(hsv, low_yellow, high_yellow)
+
+    # debug
     """
-    Detect the yellow circular marker token on a complex/coloured background.
-    Finds the most circular yellow contour above a minimum area threshold.
-    """
-    hsv  = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, np.array([20, 100, 100]), np.array([27, 255, 255]))
+    plt.imshow(masque, cmap='gray')
+    plt.title("Visualisation du Masque Jaune (Debug)")
+    plt.show()
+    #"""
 
     contours, hierarchy = cv2.findContours(mask, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
-    if not contours or hierarchy is None:
+    if contours is None or hierarchy is None:
         return None
 
-    hierarchy   = hierarchy[0]
-    best        = None
-    best_compact = 0
+    hierarchy = hierarchy[0]
+    best_circle = None
+    max_compacity = 0
+    # debug
+    # best_area = 0
 
     for i, cnt in enumerate(contours):
-        if hierarchy[i][3] != -1:     # skip inner contours
-            continue
-        ext_area = cv2.contourArea(cnt)
-        perim    = cv2.arcLength(cnt, True)
-        if perim == 0:
-            continue
+        if hierarchy[i][3] == -1:
+            external_area = cv2.contourArea(cnt)
+            perimeter = cv2.arcLength(cnt, True)
+            hole_area = 0
+            child_id = hierarchy[i][2]
 
-        # subtract hole area
-        hole_area = 0
-        child = hierarchy[i][2]
-        while child != -1:
-            hole_area += cv2.contourArea(contours[child])
-            child      = hierarchy[child][0]
+            while child_id != -1:
+                hole_area += cv2.contourArea(contours[child_id])
+                child_id = hierarchy[child_id][0]
 
-        net_area = ext_area - hole_area
-        if net_area < 23000:          # token is typically 23K–30K px²
-            continue
+            net_area = external_area - hole_area
+            if net_area < 23000: # We noticed that the area of the token is usually between 23000 and 30000
+                continue
+            compacity = (4 * np.pi * net_area) / (perimeter * perimeter)
 
-        compactness = (4 * np.pi * net_area) / (perim ** 2)
-        if compactness > best_compact:
-            best_compact = compactness
-            best         = cnt
+            #debug
+            #print(f"Forme {i} - Aire Nette: {net_area:.0f}, Compacité: {compacity:.3f}")
 
-    if best is None:
-        return None
+            if compacity > max_compacity:
+                max_compacity = compacity
+                best_circle = cnt
+                #debug
+                #best_area = net_area
 
-    M = cv2.moments(best)
-    if M["m00"] == 0:
-        return None
-    return (int(M["m10"] / M["m00"]), int(M["m01"] / M["m00"]))
+    if best_circle is not None:
+        M = cv2.moments(best_circle)
+        #debug
+        #print(f" Meilleure compacité : Aire Nette: {best_area:.0f}, Compacité: {compacity:.3f}")
+
+        if M["m00"] != 0:
+            center_x = int(M["m10"] / M["m00"])
+            center_y = int(M["m01"] / M["m00"])
+            return (center_x, center_y)
+
+    return None
