@@ -25,6 +25,9 @@ COLOR_RANGES = {
     "y": [((20, 180, 183), (33, 255, 255))],
 }
 
+MIN_CARD_AREA = 25000          # minimum contour area to count as a card
+MORPH_SIZE    = 5              # morphological closing kernel size
+
 
 # ── Zone cropping (unchanged) ─────────────────────────────────────────────────
 
@@ -124,11 +127,17 @@ def hsv_preview(output_dir, n=8):
 
 def extract_hsv_zones(df, crops_dir, output_dir, center_col, player_cols):
     """
-    For each zone crop, apply combined HSV mask (union of all colours).
-    Save one masked image per zone. Labels use m_ prefix.
+    For each zone crop, produce 4 masked images (one per colour).
+    Each masked image = full zone with only that colour visible on black bg.
+    Labels = which card types of that colour are present (multi-label).
 
-    Wild/draw_4 are included: wild → m_wild, draw_4 → m_draw_4.
-    Coloured cards: r_5 → m_5, g_reverse → m_reverse (type only, colour stripped).
+    Saves:
+      output_dir/<image_id>_<zone>_<color>.png
+      output_dir/hsv_labels.csv
+
+    CSV columns:
+      filename, image_id, zone, color, card_types
+      (card_types is semicolon-separated, e.g. "5;3" or "EMPTY")
     """
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -150,39 +159,45 @@ def extract_hsv_zones(df, crops_dir, output_dir, center_col, player_cols):
 
             cards = _parse(row[col_map[zone]])
 
-            # extract types with m_ prefix
-            types = []
+            # group card types by colour prefix
+            by_color = {}
             for card in cards:
-                if card == "wild":     types.append("wild")
-                elif card == "draw_4": types.append("draw_4")
-                else:
-                    parts = card.split("_", 1)
-                    if len(parts) == 2: types.append(parts[1])
+                if card in ("wild", "draw_4"): continue
+                parts = card.split("_", 1)
+                if len(parts) != 2: continue
+                col_prefix, card_type = parts
+                if col_prefix not in COLOR_RANGES: continue
+                by_color.setdefault(col_prefix, []).append(card_type)
 
-            # apply combined mask
             img_bgr = cv2.imread(str(img_path))
             if img_bgr is None: continue
-            hsv  = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
-            mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
+            hsv     = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+            img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+
+            # produce one masked zone per colour (all 4, even if empty)
             for color in COLOR_RANGES:
-                mask = cv2.bitwise_or(mask, _color_mask(hsv, color))
-            masked = cv2.bitwise_and(img_bgr, img_bgr, mask=mask)
+                mask   = _color_mask(hsv, color)
+                masked = cv2.bitwise_and(img_rgb, img_rgb, mask=mask)
 
-            fname = f"{iid}_{zone}.png"
-            cv2.imwrite(str(output_dir / fname), masked)
+                fname  = f"{iid}_{zone}_{color}.png"
+                cv2.imwrite(str(output_dir / fname),
+                            cv2.cvtColor(masked, cv2.COLOR_RGB2BGR))
 
-            types_str = ";".join(sorted(types)) if types else "EMPTY"
-            records.append({
-                "filename":   fname,
-                "image_id":   iid,
-                "zone":       zone,
-                "card_types": types_str,
-            })
+                types = by_color.get(color, [])
+                records.append({
+                    "filename":   fname,
+                    "image_id":   iid,
+                    "zone":       zone,
+                    "color":      color,
+                    "card_types": ";".join(sorted(types)) if types else "EMPTY",
+                })
 
     csv_path = output_dir / "hsv_labels.csv"
-    pd.DataFrame(records).to_csv(csv_path, index=False)
+    df_out   = pd.DataFrame(records)
+    df_out.to_csv(csv_path, index=False)
 
-    n_empty = sum(1 for r in records if r["card_types"] == "EMPTY")
-    print(f"Extracted {len(records)} masked zones ({n_empty} empty) → {output_dir}")
+    n_total  = len(records)
+    n_empty  = sum(1 for r in records if r["card_types"] == "EMPTY")
+    print(f"Extracted {n_total} masked zones ({n_empty} empty) → {output_dir}")
     print(f"Labels → {csv_path}")
-
+    return df_out

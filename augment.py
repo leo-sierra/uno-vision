@@ -26,17 +26,14 @@ from PIL import Image, ImageFilter
 # ── HSV colour ranges (must match crop.py) ────────────────────────────────────
 
 COLOR_RANGES = {
-    "r": [((0, 160, 230), (5, 255, 255)),
-          ((175, 175, 210), (180, 255, 255))],
-    "b": [((95, 80, 80), (120, 255, 255))],
-    "g": [((45, 80, 140), (70, 255, 255))],
-    "y": [((20, 135, 220), (30, 255, 255))],
+    "r": [((0, 150, 200), (9, 255, 255)),
+          ((175, 150, 186), (180, 255, 255))],
+    "b": [((82, 35, 162), (103, 255, 255))],
+    "g": [((47, 54, 151), (71, 255, 255))],
+    "y": [((20, 180, 183), (33, 255, 255))],
 }
 
 MORPH_SIZE = 5
-
-CARD_TYPES  = ["0","1","2","3","4","5","6","7","8","9",
-               "draw_2","reverse","skip","wild", "draw_4"]
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -62,13 +59,15 @@ def _color_mask(hsv, color):
 
 def convert_cards_to_hsv(cards_dir, hsv_cards_dir):
     """
-    Apply combined colour mask (union of R+G+B+Y) to each card crop.
-    Saves masked card (colours on black bg) to hsv_cards_dir/<card_name>.png
-    Wild and draw_4 included — their coloured portions are captured.
+    For each card crop in cards_dir, apply every colour mask and save
+    the result (card colours on black bg) to hsv_cards_dir/<color>/<card_name>.png
+
+    A red card will only produce a non-empty image under the 'r' mask.
+    Wild/draw_4 will produce images under multiple masks — skip those
+    (they need separate handling).
     """
     cards_dir     = Path(cards_dir)
     hsv_cards_dir = Path(hsv_cards_dir)
-    hsv_cards_dir.mkdir(parents=True, exist_ok=True)
 
     card_paths = sorted(
         list(cards_dir.glob("*.png")) +
@@ -79,21 +78,28 @@ def convert_cards_to_hsv(cards_dir, hsv_cards_dir):
         print(f"[warn] no card crops in {cards_dir}"); return
 
     total = 0
+    for color in COLOR_RANGES:
+        (hsv_cards_dir / color).mkdir(parents=True, exist_ok=True)
+
     for p in card_paths:
         img_bgr = cv2.imread(str(p))
         if img_bgr is None: continue
-        hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+        hsv     = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+        img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
 
-        # combined mask: union of all 4 colour ranges
-        mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
         for color in COLOR_RANGES:
-            mask = cv2.bitwise_or(mask, _color_mask(hsv, color))
+            mask    = _color_mask(hsv, color)
+            # skip if mask is mostly empty (wrong colour for this card)
+            if mask.sum() < 5000: continue
+            masked  = cv2.bitwise_and(img_rgb, img_rgb, mask=mask)
+            out_p   = hsv_cards_dir / color / f"{p.stem}.png"
+            cv2.imwrite(str(out_p), cv2.cvtColor(masked, cv2.COLOR_RGB2BGR))
+            total += 1
 
-        masked = cv2.bitwise_and(img_bgr, img_bgr, mask=mask)
-        cv2.imwrite(str(hsv_cards_dir / f"{p.stem}.png"), masked)
-        total += 1
-
-    print(f"Converted {total} cards → {hsv_cards_dir}")
+    print(f"Converted {total} card×colour images → {hsv_cards_dir}")
+    for color in COLOR_RANGES:
+        n = len(list((hsv_cards_dir / color).glob("*.png")))
+        print(f"  {color}: {n} cards")
 
 
 # ── 2. Background pools ──────────────────────────────────────────────────────
@@ -239,39 +245,31 @@ CSV_COLUMNS = [
 def generate_synthetic(hsv_cards_dir, output_dir,
                         clean_bg_paths=None, noisy_bg_paths=None,
                         n_per_kind=None,
-                        max_angle=8, max_overlap=0.8, max_tries=30,
+                        max_angle=8,
+                        max_overlap=0.8,
+                        max_tries=30,
                         seed=42):
     """
-    Generate synthetic HSV-masked zones from HSV-masked card crops.
-    All cards in one folder — wild and draw_4 included.
-    Labels are types only: 0-9, skip, reverse, draw_2, wild, draw_4.
+    Generate synthetic HSV-masked zone images.
+
+    For each colour: load HSV-masked card crops → paste onto HSV-masked
+    empty zone backgrounds. Everything stays in the masked domain
+    (card colours on black) — same distribution as real HSV extracts.
+
+    Generates per colour × per count combination.
+    Output:  output_dir/<kind>/<color>/<id>.png  +  output_dir/synthetic.csv
     """
     if n_per_kind is None:
         n_per_kind = {
-            "SINGLE": 1500, "SINGLE_NOISE": 1000,
-            "DOUBLE": 800,  "DOUBLE_NOISE": 500,
-            "TRIPLE": 400,  "TRIPLE_NOISE": 300,
+            "SINGLE": 600, "SINGLE_NOISE": 400,
+            "DOUBLE": 300, "DOUBLE_NOISE": 200,
+            "TRIPLE": 150, "TRIPLE_NOISE": 100,
         }
 
     clean_bg_paths = list(clean_bg_paths or [])
     noisy_bg_paths = list(noisy_bg_paths or [])
     hsv_cards_dir  = Path(hsv_cards_dir)
     output_dir     = Path(output_dir)
-
-    # load all HSV-masked cards (flat folder, no colour subfolders)
-    cache = {}
-    for p in sorted(hsv_cards_dir.glob("*.png")):
-        img = cv2.imread(str(p))
-        if img is not None:
-            cache[p.stem] = img
-    if not cache:
-        print("[warn] no HSV cards"); return
-
-    # map card name → type label
-    def card_to_type(name):
-        if name in ("wild", "draw_4"): return name
-        parts = name.split("_", 1)
-        return parts[1] if len(parts) == 2 else name
 
     KIND_SPEC = {
         "SINGLE":       (1, clean_bg_paths),
@@ -282,60 +280,98 @@ def generate_synthetic(hsv_cards_dir, output_dir,
         "TRIPLE_NOISE": (3, noisy_bg_paths),
     }
 
-    rng    = random.Random(seed)
-    picker = _BalancedPicker(cache.keys(), rng)
-    rows   = []
+    rng  = random.Random(seed)
+    rows = []
 
-    for kind, (n_cards, bg_pool) in KIND_SPEC.items():
-        n = n_per_kind.get(kind, 0)
-        if n == 0: continue
-        if not bg_pool:
-            print(f"  [skip] {kind} — no backgrounds"); continue
+    for color in COLOR_RANGES:
+        color_card_dir = hsv_cards_dir / color
+        if not color_card_dir.exists(): continue
 
-        (output_dir / kind).mkdir(parents=True, exist_ok=True)
+        # load all HSV-masked card images for this colour
+        cache = {}
+        for p in sorted(color_card_dir.glob("*.png")):
+            img = cv2.imread(str(p))
+            if img is not None:
+                cache[p.stem] = img
+        if not cache:
+            print(f"  [skip] {color} — no HSV card crops"); continue
 
-        for i in range(n):
-            # mask the background with combined HSV mask
-            bg_bgr = cv2.imread(str(rng.choice(bg_pool)))
-            if bg_bgr is None: continue
-            bg_hsv = cv2.cvtColor(bg_bgr, cv2.COLOR_BGR2HSV)
-            bg_mask = np.zeros(bg_hsv.shape[:2], dtype=np.uint8)
-            for color in COLOR_RANGES:
-                bg_mask = cv2.bitwise_or(bg_mask, _color_mask(bg_hsv, color))
-            bg_masked = cv2.bitwise_and(bg_bgr, bg_bgr, mask=bg_mask)
+        picker = _BalancedPicker(cache.keys(), rng)
 
-            bH, bW = bg_masked.shape[:2]
-            chosen = picker.pick(n_cards)
-            placed = []
-            composite = bg_masked.copy()
+        for kind, (n_cards, bg_pool) in KIND_SPEC.items():
+            n = n_per_kind.get(kind, 0)
+            if n == 0: continue
+            if not bg_pool:
+                print(f"  [skip] {color}/{kind} — no backgrounds"); continue
 
-            for name in chosen:
-                card_bgr = cache[name]
-                cH, cW   = card_bgr.shape[:2]
-                angle    = rng.uniform(-max_angle, max_angle) if max_angle else 0
-                rcW, rcH = _rotated_size(cW, cH, angle)
-                px, py, box = _find_pos(bW, bH, rcW, rcH, placed,
-                                         max_overlap, max_tries, rng)
-                placed.append(box)
-                composite = _paste_masked(composite, card_bgr, px, py, angle, rng)
+            out_kind = output_dir / kind / color
+            out_kind.mkdir(parents=True, exist_ok=True)
 
-            img_id = f"{i:05d}"
-            cv2.imwrite(str(output_dir / kind / f"{img_id}.png"), composite)
+            for i in range(n):
+                # background: apply same colour mask to empty zone
+                bg_path = rng.choice(bg_pool)
+                bg_bgr  = cv2.imread(str(bg_path))
+                if bg_bgr is None: continue
+                bg_hsv  = cv2.cvtColor(bg_bgr, cv2.COLOR_BGR2HSV)
+                bg_mask = _color_mask(bg_hsv, color)
+                bg_masked = cv2.bitwise_and(bg_bgr, bg_bgr, mask=bg_mask)
 
-            types     = [card_to_type(name) for name in chosen]
-            types_str = ";".join(sorted(types)) if types else "EMPTY"
-            rows.append({
-                "filename":   f"{kind}/{img_id}.png",
-                "card_types": types_str,
-            })
+                bH, bW = bg_masked.shape[:2]
 
-        print(f"  {kind}: {n} images")
+                chosen  = picker.pick(n_cards)
+                placed  = []
+                composite = bg_masked.copy()
+
+                for name in chosen:
+                    card_bgr = cache[name]
+                    cH, cW   = card_bgr.shape[:2]
+                    angle    = rng.uniform(-max_angle, max_angle) if max_angle else 0
+                    rcW, rcH = _rotated_size(cW, cH, angle)
+                    px, py, box = _find_pos(bW, bH, rcW, rcH, placed,
+                                             max_overlap, max_tries, rng)
+                    placed.append(box)
+                    composite = _paste_masked(composite, card_bgr, px, py, angle, rng)
+
+                img_id = f"{i:05d}"
+                cv2.imwrite(str(out_kind / f"{img_id}.png"), composite)
+
+                # extract card types from card names (e.g. "r_5" → "5")
+                types = []
+                for name in chosen:
+                    parts = name.split("_", 1)
+                    if len(parts) == 2:
+                        types.append(parts[1])
+                    else:
+                        types.append(name)
+
+                cards_str = ";".join(sorted(types)) if types else "EMPTY"
+                rows.append({
+                    "image_id":       f"{kind}/{color}/{img_id}",
+                    "center_card":    "EMPTY",
+                    "active_player":  "p1",
+                    "player_1_cards": cards_str,
+                    "player_2_cards": "EMPTY",
+                    "player_3_cards": "EMPTY",
+                    "player_4_cards": "EMPTY",
+                })
+
+            print(f"  {color}/{kind}: {n} images")
 
     csv_path = output_dir / "synthetic.csv"
-    pd.DataFrame(rows).to_csv(csv_path, index=False)
+    pd.DataFrame(rows, columns=CSV_COLUMNS).to_csv(csv_path, index=False)
+
     print(f"\nWrote {len(rows)} rows → {csv_path}")
-    print(f"Card balance — min: {min(picker.use.values())}  "
-          f"max: {max(picker.use.values())}")
+    if rows:
+        print(f"Card balance — min: {min(picker.use.values())}  "
+              f"max: {max(picker.use.values())}  "
+              f"mean: {sum(picker.use.values())/len(picker.use):.1f}")
+
+
+# ── 4. Load synthetic samples ─────────────────────────────────────────────────
+
+CARD_TYPES  = ["0","1","2","3","4","5","6","7","8","9",
+               "draw_2","reverse","skip", "wild", "draw_4"]
+TYPE_TO_IDX = {t: i for i, t in enumerate(CARD_TYPES)}
 
 
 def load_synthetic_samples(synthetic_dir, num_types=len(CARD_TYPES), size=None):

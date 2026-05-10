@@ -164,9 +164,11 @@ def build_dataset(hsv_dir, empty_ratio=0.3):
 
 
 def build_synthetic_dataset(synthetic_dir, size=None):
+    """Read synthetic.csv → (paths, multi_hot_labels)."""
     synthetic_dir = Path(synthetic_dir)
     csv_path      = synthetic_dir / "synthetic.csv"
-    if not csv_path.exists(): return [], []
+    if not csv_path.exists():
+        print(f"[warn] {csv_path} not found"); return [], []
 
     df = pd.read_csv(csv_path)
     if size is not None and size < len(df):
@@ -174,16 +176,16 @@ def build_synthetic_dataset(synthetic_dir, size=None):
 
     paths, labels = [], []
     for _, row in df.iterrows():
-        p = synthetic_dir / row["filename"]
+        p = synthetic_dir / f"{row['image_id']}.png"
         if not p.exists(): continue
         mh    = torch.zeros(NUM_TYPES, dtype=torch.float32)
-        types = _parse(row["card_types"])
+        types = _parse(row["player_1_cards"])
         for t in types:
             if t in TYPE_TO_IDX: mh[TYPE_TO_IDX[t]] = 1.0
         paths.append(p)
         labels.append(mh)
 
-    print(f"Synthetic: {len(paths)} samples")
+    print(f"Synthetic dataset: {len(paths)} samples")
     return paths, labels
 
 
@@ -236,7 +238,7 @@ def train(hsv_dir, device,
     )
 
     history = {"train_loss": [], "val_loss": [], "val_f1": []}
-    best = float("inf"); pat = 0; best_f1 = 0.0
+    best = float("inf"); pat = 0
 
     for ep in range(1, epochs + 1):
         # ── train ─────────────────────────────────────────────────────────
@@ -343,9 +345,8 @@ def classify_zone_mask(model, masked_rgb, device, threshold=0.5):
 
 def predict_zone(zone_path, model, device, threshold=0.5):
     """
-    Inference: run per-colour mask → classify each → prefix with colour.
-    Wild/draw_4: run combined mask, check for those two types specifically.
-    Returns ['r_5', 'g_reverse', 'wild', 'draw_4', ...]
+    Full pipeline: 4 colour masks → classify each → combine → deduplicate.
+    Returns list like ['r_5', 'g_reverse'].
     """
     img_bgr = cv2.imread(str(zone_path))
     if img_bgr is None: return []
@@ -353,7 +354,6 @@ def predict_zone(zone_path, model, device, threshold=0.5):
     img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
 
     cards = []
-
     for color in COLOR_RANGES:
         mask   = _color_mask(hsv, color)
         masked = cv2.bitwise_and(img_rgb, img_rgb, mask=mask)
@@ -366,6 +366,7 @@ def predict_zone(zone_path, model, device, threshold=0.5):
     for c in cards:
         if c not in seen: seen.add(c); unique.append(c)
     return unique
+
 
 def predict_preview(image_id, crops_dir, zones, model, device, threshold=0.5):
     fig, axes = plt.subplots(1, 5, figsize=(20, 4))
