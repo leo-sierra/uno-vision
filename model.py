@@ -1,4 +1,14 @@
+"""
+TypeNet v2 — ResNet-style, ~1.2M params, GPU-optimized.
+
+Designed for HSV-masked zone images (card colours on black background).
+Multi-label: 13 card types (0-9, skip, reverse, draw_2).
+
+GPU features: mixed precision, large batch, OneCycleLR.
+"""
+
 import json
+from pyexpat import model
 import random
 from collections import Counter
 from pathlib import Path
@@ -11,57 +21,79 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
-from torch.utils.data import Dataset, DataLoader, WeightedRandomSampler
+from torch.utils.data import Dataset, DataLoader
 from torchvision import transforms
+from old.V_awesome.crop import COLOR_RANGES, _color_mask
 
 
 # ── Config ────────────────────────────────────────────────────────────────────
 
-INPUT_H, INPUT_W = 128, 256
+CARD_TYPES  = ["0","1","2","3","4","5","6","7","8","9",
+               "draw_2","reverse","skip","wild", "draw_4"]
+TYPE_TO_IDX = {t: i for i, t in enumerate(CARD_TYPES)}
+NUM_TYPES   = len(CARD_TYPES)
 
-TFMS = transforms.Compose([
-    transforms.Resize((INPUT_H, INPUT_W)),
+INPUT_SIZE  = 224
+
+TRAIN_TFMS = transforms.Compose([
+    transforms.Resize((INPUT_SIZE, INPUT_SIZE)),
+    transforms.RandomHorizontalFlip(),
+    transforms.RandomRotation(5),
+    transforms.RandomAffine(0, translate=(0.05, 0.05)),
+    transforms.ToTensor(),
+    transforms.Normalize([0.5]*3, [0.5]*3),
+])
+
+VAL_TFMS = transforms.Compose([
+    transforms.Resize((INPUT_SIZE, INPUT_SIZE)),
     transforms.ToTensor(),
     transforms.Normalize([0.5]*3, [0.5]*3),
 ])
 
 
-# ── Model ─────────────────────────────────────────────────────────────────────
+# ── Model (~1.2M params) ─────────────────────────────────────────────────────
 
-class CardNet(nn.Module):
-    """
-    Shared backbone → two heads:
-
-      center_head — trained with CrossEntropy on single-card zones.
-                    Outputs a single winning class (softmax / argmax).
-
-      player_head — trained with Focal BCE on multi-card and empty zones.
-                    Outputs independent per-class probabilities (sigmoid).
-
-    Inference routing (per zone):
-      center zone          → center_head argmax  (always single card)
-      player zone, n=0     → EMPTY               (player_head fired nothing)
-      player zone, n=1     → center_head argmax  (sharper single-card id)
-      player zone, n>1     → player_head labels  (multi-label)
-    """
-    def __init__(self, num_classes):
+class ResBlock(nn.Module):
+    """Basic residual block with optional downsampling."""
+    def __init__(self, in_ch, out_ch, stride=1):
         super().__init__()
-        self.backbone = nn.Sequential(
-            nn.Conv2d(3,   32,  3, padding=1, bias=False), nn.BatchNorm2d(32),  nn.ReLU(),
-            nn.MaxPool2d(2),
-            nn.Conv2d(32,  64,  3, padding=1, bias=False), nn.BatchNorm2d(64),  nn.ReLU(),
-            nn.MaxPool2d(2),
-            nn.Conv2d(64,  128, 3, padding=1, bias=False), nn.BatchNorm2d(128), nn.ReLU(),
-            nn.MaxPool2d(2),
-            nn.Conv2d(128, 256, 3, padding=1, bias=False), nn.BatchNorm2d(256), nn.ReLU(),
-        )
-        self.pool        = nn.AdaptiveAvgPool2d(1)
-        self.center_head = nn.Linear(256, num_classes)   # CE  — single card
-        self.player_head = nn.Linear(256, num_classes)   # focal BCE — multi-label
+        self.conv1 = nn.Conv2d(in_ch, out_ch, 3, stride, 1, bias=False)
+        self.bn1   = nn.BatchNorm2d(out_ch)
+        self.conv2 = nn.Conv2d(out_ch, out_ch, 3, 1, 1, bias=False)
+        self.bn2   = nn.BatchNorm2d(out_ch)
+        self.skip  = nn.Sequential(
+            nn.Conv2d(in_ch, out_ch, 1, stride, bias=False),
+            nn.BatchNorm2d(out_ch),
+        ) if in_ch != out_ch or stride != 1 else nn.Identity()
 
     def forward(self, x):
-        feat = self.pool(self.backbone(x)).flatten(1)    # (B, 256)
-        return self.center_head(feat), self.player_head(feat)
+        out = F.relu(self.bn1(self.conv1(x)))
+        out = self.bn2(self.conv2(out))
+        return F.relu(out + self.skip(x))
+
+
+class TypeNet(nn.Module):
+    def __init__(self, num_types=NUM_TYPES):
+        super().__init__()
+        self.stem = nn.Sequential(
+            nn.Conv2d(3, 64, 7, stride=2, padding=3, bias=False),
+            nn.BatchNorm2d(64), nn.ReLU(),
+            nn.MaxPool2d(3, stride=2, padding=1),           # 56×56
+        )
+        self.layer1 = nn.Sequential(ResBlock(64,  64),  ResBlock(64,  64))    # 56×56
+        self.layer2 = nn.Sequential(ResBlock(64,  128, 2), ResBlock(128, 128))  # 28×28
+        self.layer3 = nn.Sequential(ResBlock(128, 256, 2), ResBlock(256, 256))  # 14×14
+        self.pool   = nn.AdaptiveAvgPool2d(1)
+        self.drop   = nn.Dropout(0.3)
+        self.head   = nn.Linear(256, num_types)
+
+    def forward(self, x):
+        x = self.stem(x)
+        x = self.layer1(x)
+        x = self.layer2(x)
+        x = self.layer3(x)
+        x = self.pool(x).flatten(1)
+        return self.head(self.drop(x))
 
 
 def count_parameters(model):
@@ -78,426 +110,303 @@ def _parse(cell):
     return [] if s in ("", "EMPTY") else [t.strip() for t in s.split(";") if t.strip()]
 
 
-def build_real_samples(df, crops_dir, class_to_idx, num_classes, center_col, player_cols):
-    """(img_path, kind_tag, multi_hot, weight) from real game frames."""
-    raw       = []
-    card_freq = Counter()
+class HSVDataset(Dataset):
+    def __init__(self, img_paths, labels, tfms):
+        self.paths  = img_paths
+        self.labels = labels
+        self.tfms   = tfms
 
-    for _, row in df.iterrows():
-        iid   = str(row["image_id"])
-        noisy = iid.startswith("L10009")
-
-        p   = Path(crops_dir) / "center" / f"{iid}.png"
-        tok = str(row[center_col]).strip()
-        if p.exists() and tok in class_to_idx:
-            raw.append((p, iid, [tok]))
-            card_freq[tok] += 1
-
-        for i, col in enumerate(player_cols, 1):
-            p     = Path(crops_dir) / f"player{i}" / f"{iid}.png"
-            if not p.exists(): continue
-            cards = _parse(row[col])
-            raw.append((p, iid, cards))
-            for c in cards: card_freq[c] += 1
-
-    def kind_tag(iid, n):
-        noisy = iid.startswith("L10009")
-        if n == 0: return "EMPTY"
-        if n == 1: return "SINGLE_NOISE" if noisy else "SINGLE"
-        if n == 2: return "DOUBLE_NOISE" if noisy else "DOUBLE"
-        if n == 3: return "TRIPLE_NOISE" if noisy else "TRIPLE"
-        return "QUAD"
-
-    samples = []
-    for path, iid, cards in raw:
-        mh = torch.zeros(num_classes, dtype=torch.float32)
-        for c in cards:
-            if c in class_to_idx: mh[class_to_idx[c]] = 1.0
-        w = 1.0 / min((card_freq[c] for c in cards if c in class_to_idx), default=1) \
-            if cards else 1.0
-        samples.append((path, kind_tag(iid, len(cards)), mh, w))
-
-    return samples
-
-
-class ZoneDataset(Dataset):
-    def __init__(self, samples):
-        self.samples = samples
-
-    def __len__(self): return len(self.samples)
+    def __len__(self): return len(self.paths)
 
     def __getitem__(self, i):
-        path, _, label, _ = self.samples[i]
-        img = TFMS(Image.open(path).convert("RGB"))
-        # k=0 → single card  → routed to center_head (CE)
-        # k=1 → empty or multi → routed to player_head (focal BCE)
-        k = 0 if label.sum().item() == 1 else 1
-        return img, k, label
+        img = Image.open(self.paths[i]).convert("RGB")
+        return self.tfms(img), self.labels[i]
 
 
-# ── Threshold search (player_head only) ──────────────────────────────────────
+def build_dataset(hsv_dir, empty_ratio=0.3):
+    """
+    Read hsv_labels.csv → (paths, multi_hot_labels).
+    Caps empty zones so they don't exceed empty_ratio of total.
+    """
+    hsv_dir  = Path(hsv_dir)
+    csv_path = hsv_dir / "hsv_labels.csv"
+    if not csv_path.exists():
+        print(f"[warn] {csv_path} not found"); return [], []
 
-def find_best_threshold(model, val_dl, device, candidates=None):
-    """Sweep thresholds on player_head outputs for multi-card val zones."""
-    if candidates is None:
-        candidates = [round(t, 2) for t in torch.arange(0.1, 0.9, 0.02).tolist()]
+    df       = pd.read_csv(csv_path)
+    nonempty = df[df["card_types"] != "EMPTY"]
+    empty    = df[df["card_types"] == "EMPTY"]
+    max_empty = int(len(nonempty) * empty_ratio / max(0.01, 1 - empty_ratio))
+    if len(empty) > max_empty:
+        empty = empty.sample(max_empty, random_state=42)
+    df = pd.concat([nonempty, empty]).reset_index(drop=True)
 
-    model.eval()
-    all_probs, all_labels = [], []
-    with torch.no_grad():
-        for x, kind, labels in val_dl:
-            _, logits_p = model(x.to(device))
-            probs = torch.sigmoid(logits_p).cpu()
-            mp    = kind == 1
-            if mp.any():
-                all_probs.append(probs[mp])
-                all_labels.append(labels[mp])
+    paths, labels = [], []
+    counts = Counter()
+    for _, row in df.iterrows():
+        p = hsv_dir / row["filename"]
+        if not p.exists(): continue
+        mh = torch.zeros(NUM_TYPES, dtype=torch.float32)
+        ct = str(row["card_types"]).strip()
+        if ct != "EMPTY":
+            for t in ct.split(";"):
+                t = t.strip()
+                if t in TYPE_TO_IDX:
+                    mh[TYPE_TO_IDX[t]] = 1.0
+                    counts[t] += 1
+        paths.append(p)
+        labels.append(mh)
 
-    if not all_probs:
-        return 0.4
+    print(f"Real dataset: {len(nonempty)} with cards + {len(empty)} empty = {len(df)}")
+    for t in CARD_TYPES:
+        print(f"  {t}: {counts.get(t, 0)}")
+    return paths, labels
 
-    P = torch.cat(all_probs); L = torch.cat(all_labels)
-    best_thr, best_f1 = 0.4, 0.0
-    for thr in candidates:
-        pp   = (P >= thr).float()
-        tp   = ((pp==1)&(L==1)).sum().item()
-        fp   = ((pp==1)&(L==0)).sum().item()
-        fn   = ((pp==0)&(L==1)).sum().item()
-        prec = tp / max(1, tp+fp)
-        rec  = tp / max(1, tp+fn)
-        f1   = 2*prec*rec / max(1e-9, prec+rec)
-        if f1 > best_f1:
-            best_f1, best_thr = f1, thr
 
-    print(f"  Best player threshold: {best_thr:.2f}  (val F1={best_f1:.3f})")
-    return best_thr
+def build_synthetic_dataset(synthetic_dir, size=None):
+    synthetic_dir = Path(synthetic_dir)
+    csv_path      = synthetic_dir / "synthetic.csv"
+    if not csv_path.exists(): return [], []
+
+    df = pd.read_csv(csv_path)
+    if size is not None and size < len(df):
+        df = df.sample(size, random_state=42).reset_index(drop=True)
+
+    paths, labels = [], []
+    for _, row in df.iterrows():
+        p = synthetic_dir / row["filename"]
+        if not p.exists(): continue
+        mh    = torch.zeros(NUM_TYPES, dtype=torch.float32)
+        types = _parse(row["card_types"])
+        for t in types:
+            if t in TYPE_TO_IDX: mh[TYPE_TO_IDX[t]] = 1.0
+        paths.append(p)
+        labels.append(mh)
+
+    print(f"Synthetic: {len(paths)} samples")
+    return paths, labels
 
 
 # ── Training ──────────────────────────────────────────────────────────────────
 
-def train(samples, card_classes, device,
-          kinds=None, seed=42, epochs=30, batch_size=16, lr=1e-3,
-          patience=15, pretrained_path=None, save_path="card_net.pt"):
+def train(hsv_dir, device,
+          synthetic_dir=None, synthetic_size=None,
+          seed=42, epochs=100, batch_size=128, lr=3e-3,
+          patience=25, empty_ratio=0.3,
+          save_path="type_net.pt", log_path="type_training_log.json"):
+    """
+    Train TypeNet with mixed precision, OneCycleLR, train-time augmentation.
 
-    num_classes = len(card_classes)
-    subset      = [s for s in samples if kinds is None or s[1] in kinds]
-    if not subset:
-        print(f"[warn] no samples for kinds={kinds}"); return {}, None
+    Combines real HSV extracts + synthetic HSV zones.
+    Focal BCE loss, multi-label 13 types.
+    """
+    # build combined dataset
+    real_paths, real_labels     = build_dataset(hsv_dir, empty_ratio=empty_ratio)
+    synth_paths, synth_labels   = [], []
+    if synthetic_dir:
+        synth_paths, synth_labels = build_synthetic_dataset(synthetic_dir, size=synthetic_size)
 
-    random.Random(seed).shuffle(subset)
-    split    = int(0.6 * len(subset))
-    train_s  = subset[:split]
-    val_s    = subset[split:]
+    all_paths  = real_paths + synth_paths
+    all_labels = real_labels + synth_labels
+    if not all_paths:
+        print("[warn] no data"); return
 
-    w        = torch.tensor([s[3] for s in train_s], dtype=torch.float)
-    sampler  = WeightedRandomSampler(w, len(w), replacement=True)
-    train_dl = DataLoader(ZoneDataset(train_s), batch_size=batch_size,
-                          sampler=sampler, num_workers=0)
-    val_dl   = DataLoader(ZoneDataset(val_s),   batch_size=batch_size,
-                          shuffle=False,         num_workers=0)
+    # shuffle and split
+    combined = list(zip(all_paths, all_labels))
+    random.Random(seed).shuffle(combined)
+    split = int(0.8 * len(combined))
+    train_p, train_l = zip(*combined[:split])
+    val_p,   val_l   = zip(*combined[split:])
 
-    print(f"  kinds={dict(Counter(s[1] for s in subset))}  "
-          f"train={len(train_s)} val={len(val_s)}")
+    train_dl = DataLoader(HSVDataset(train_p, train_l, TRAIN_TFMS),
+                      batch_size=batch_size, shuffle=True,
+                      num_workers=4, pin_memory=True,
+                      persistent_workers=True, prefetch_factor=4)
+    val_dl   = DataLoader(HSVDataset(val_p, val_l, VAL_TFMS),
+                          batch_size=batch_size, shuffle=False,
+                          num_workers=4, pin_memory=True, persistent_workers=True)
 
-    model = CardNet(num_classes).to(device)
-    if pretrained_path and Path(pretrained_path).exists():
-        model.load_state_dict(torch.load(pretrained_path, map_location=device)["model"])
-        print(f"  Loaded {pretrained_path}")
+    print(f"\nTrain: {len(train_p)}   Val: {len(val_p)}   Device: {device}")
 
-    opt   = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=1e-4)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
+    model  = TypeNet().to(device)
+    count_parameters(model)
+    opt    = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    sched  = torch.optim.lr_scheduler.OneCycleLR(
+        opt, max_lr=lr, epochs=epochs, steps_per_epoch=len(train_dl)
+    )
 
-    history = {"train_loss": [], "val_loss": [], "center_acc": [], "player_f1": []}
-    best    = float("inf")
-    pat     = 0
+    history = {"train_loss": [], "val_loss": [], "val_f1": []}
+    best = float("inf"); pat = 0; best_f1 = 0.0
 
     for ep in range(1, epochs + 1):
-        # ── train ─────────────────────────────────────────────────────────────
+        # ── train ─────────────────────────────────────────────────────────
         model.train(); tr = n = 0
-        for x, kind, labels in train_dl:
-            x, kind, labels = x.to(device), kind.to(device), labels.to(device)
-            logits_c, logits_p = model(x)
-
-            loss = torch.zeros(1, device=device)
-
-            # single-card zones → CrossEntropy on center_head
-            mc = kind == 0
-            if mc.any():
-                loss = loss + F.cross_entropy(logits_c[mc], labels[mc].argmax(1), label_smoothing=0.1)
-
-            # multi-card / empty zones → Focal BCE on player_head
-            mp = kind == 1
-
-            if mp.any():
-                logits = logits_p[mp]
-                targets = labels[mp]
-
-                # ASL parameters
-                gamma_neg = 4
-                gamma_pos = 0
-                margin    = 0.05
-
-                p   = torch.sigmoid(logits)
-                # shift the negative probability — discards easy negatives entirely
-                p_neg = (p - margin).clamp(min=0)
-                
-                # asymmetric focusing
-                pt_pos = targets * p
-                pt_neg = (1 - targets) * (1 - p_neg)
-                
-                loss_pos = targets * torch.log(p.clamp(min=1e-8))
-                loss_neg = (1 - targets) * torch.log((1 - p_neg).clamp(min=1e-8))
-                
-                # asymmetric weighting
-                w_pos = (1 - p).pow(gamma_pos)        # gamma_pos=0 → no down-weighting of positives
-                w_neg = p_neg.pow(gamma_neg)           # gamma_neg=4 → strong suppression of easy negatives
-                
-                loss_asl = -(w_pos * loss_pos + w_neg * loss_neg).sum() / targets.sum().clamp(min=1)
-                loss     = loss + loss_asl
-
-            opt.zero_grad(); loss.backward(); opt.step()
+        for x, y in train_dl:
+            x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
+            opt.zero_grad(set_to_none=True)
+            logits = model(x)
+            p      = torch.sigmoid(logits)
+            bce_   = F.binary_cross_entropy_with_logits(logits, y, reduction="none")
+            pt     = y * p + (1-y) * (1-p)
+            loss   = ((1-pt).pow(2) * bce_).sum() / y.sum().clamp(min=1)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            sched.step()
             tr += loss.item() * x.size(0); n += x.size(0)
-        sched.step()
 
-        # ── val ───────────────────────────────────────────────────────────────
-        model.eval(); vl = vn = 0
-        c_ok = c_n = p_tp = p_fp = p_fn = 0
-        with torch.no_grad():
-            for x, kind, labels in val_dl:
-                x, kind, labels = x.to(device), kind.to(device), labels.to(device)
-                logits_c, logits_p = model(x)
+        # ── val ───────────────────────────────────────────────────────────
 
-                # val loss (same structure as train)
-                batch_loss = torch.zeros(1, device=device)
-                mc = kind == 0
-                if mc.any():
-                    batch_loss = batch_loss + F.cross_entropy(
-                        logits_c[mc], labels[mc].argmax(1))
-                mp = kind == 1
-                if mp.any():
-                    p    = torch.sigmoid(logits_p[mp])
-                    bce_ = F.binary_cross_entropy_with_logits(
-                        logits_p[mp], labels[mp], reduction="none")
-                    pt   = labels[mp]*p + (1-labels[mp])*(1-p)
-                    batch_loss = batch_loss + \
-                        ((1-pt).pow(2)*bce_).sum() / labels[mp].sum().clamp(min=1)
-                vl += batch_loss.item(); vn += 1
+        # only validate every 5 epochs:
+        if ep % 5 == 0 or ep == epochs:
 
-                # center accuracy (center_head argmax on single-card zones)
-                if mc.any():
-                    c_ok += (logits_c[mc].argmax(1) == labels[mc].argmax(1)).sum().item()
-                    c_n  += mc.sum().item()
+            model.eval(); vl = vn = tp = fp = fn = 0
 
-                # player F1 (player_head at fixed 0.4 during training)
-                if mp.any():
-                    pp    = (torch.sigmoid(logits_p[mp]) >= 0.4).float()
-                    yt    = labels[mp]
-                    p_tp += ((pp==1)&(yt==1)).sum().item()
-                    p_fp += ((pp==1)&(yt==0)).sum().item()
-                    p_fn += ((pp==0)&(yt==1)).sum().item()
+            with torch.no_grad():
+                for x, y in val_dl:
+                    x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
+                    logits = model(x)
+                    p      = torch.sigmoid(logits)
+                    bce_   = F.binary_cross_entropy_with_logits(logits, y, reduction="none")
+                    pt     = y * p + (1-y) * (1-p)
+                    vl    += ((1-pt).pow(2) * bce_).sum().item() / y.sum().clamp(min=1).item()
+                    vn    += 1
+                    pp     = (p >= 0.5).float()
+                    tp    += ((pp==1)&(y==1)).sum().item()
+                    fp    += ((pp==1)&(y==0)).sum().item()
+                    fn    += ((pp==0)&(y==1)).sum().item()
 
-        val_loss = vl / max(1, vn)
-        c_acc    = c_ok / max(1, c_n)
-        prec     = p_tp / max(1, p_tp+p_fp)
-        rec      = p_tp / max(1, p_tp+p_fn)
-        f1       = 2*prec*rec / max(1e-9, prec+rec)
+            val_loss = vl / max(1, vn)
+            prec = tp / max(1, tp+fp); rec = tp / max(1, tp+fn)
+            f1   = 2*prec*rec / max(1e-9, prec+rec)
+            cur_lr = opt.param_groups[0]['lr']
 
-        history["train_loss"].append(tr / max(1, n))
-        history["val_loss"].append(val_loss)
-        history["center_acc"].append(c_acc)
-        history["player_f1"].append(f1)
+            history["train_loss"].append(tr / max(1, n))
+            history["val_loss"].append(val_loss)
+            history["val_f1"].append(f1)
 
-        print(f"  ep {ep:03d} | loss {val_loss:.3f} | "
-              f"center_acc {c_acc:.3f} | player_F1 {f1:.3f} | pat {pat}/{patience}")
+            print(f"  ep {ep:03d} | loss {val_loss:.3f} | F1 {f1:.3f} | "
+                f"lr {cur_lr:.1e} | pat {pat}/{patience}")
 
-        if val_loss < best:
-            best = val_loss; pat = 0
-            best_thr = find_best_threshold(model, val_dl, device)
-            torch.save({"model": model.state_dict(), "classes": card_classes,
-                        "player_thr": best_thr}, save_path)
+            if val_loss < best:
+                best = val_loss; pat = 0
+                torch.save({"model": model.state_dict(), "types": CARD_TYPES}, save_path)
+            if f1 > best_f1:
+                best_f1 = f1; pat = 0
+                torch.save({"model": model.state_dict(), "types": CARD_TYPES}, save_path.replace(".pt", "_best_f1.pt"))
+            else:
+                pat += 1
+                if pat >= patience:
+                    print(f"  Early stopping at epoch {ep}."); break
+                
+            
+                
         else:
-            pat += 1
-            if pat >= patience:
-                print(f"  Early stopping at epoch {ep}."); break
-
-    print(f"  Best val loss {best:.4f} → {save_path}")
-    return history, model
+            history["val_loss"].append(history["val_loss"][-1] if history["val_loss"] else 0)
+            history["val_f1"].append(history["val_f1"][-1] if history["val_f1"] else 0)
 
 
-def multitrain(real_samples, card_classes, device,
-               stages, epochs_list,
-               synthetic_samples=None,
-               seed=42, batch_size=16, lr=1e-3,
-               patience=15, save_path="card_net.pt",
-               log_path="training_log.json"):
-    """
-    Curriculum training. Each stage: (kinds, use_synthetic, use_real).
-    Saves JSON log after every stage. No return value.
-    """
-    assert len(stages) == len(epochs_list)
-    synthetic_samples = synthetic_samples or []
-    log        = {"stages": []}
-    pretrained = None
-
-    for idx, ((kinds, use_synth, use_real), n_epochs) in enumerate(zip(stages, epochs_list)):
-        print(f"\n{'='*60}")
-        print(f"Stage {idx+1}/{len(stages)}  kinds={kinds}  "
-              f"synth={use_synth}  real={use_real}")
-        print(f"{'='*60}")
-
-        pool = []
-        if use_synth: pool.extend(synthetic_samples)
-        if use_real:  pool.extend(real_samples)
-        if not pool:
-            print("[skip] empty pool"); continue
-
-        h, _ = train(pool, card_classes, device,
-                     kinds=kinds, seed=seed, epochs=n_epochs, batch_size=batch_size,
-                     lr=lr, patience=patience, pretrained_path=pretrained,
-                     save_path=save_path)
-        pretrained = save_path
-
-        log["stages"].append({
-            "stage": idx+1, "kinds": kinds,
-            "use_synthetic": use_synth, "use_real": use_real, "history": h,
-        })
-        with open(log_path, "w") as f:
-            json.dump(log, f, indent=2)
-        print(f"  Log → {log_path}")
+    with open(log_path, "w") as f:
+        json.dump(history, f, indent=2)
+    print(f"Best val loss {best:.4f} → {save_path}")
 
 
-# ── Plotting ──────────────────────────────────────────────────────────────────
-
-def plot_log(log_path="training_log.json"):
-    """Plot training curves from JSON log. Epochs in global order, stages colored."""
+def plot_log(log_path="type_training_log.json"):
     with open(log_path) as f:
-        log = json.load(f)
-
-    colors = plt.cm.tab10.colors
-    fig, axes = plt.subplots(1, 3, figsize=(15, 4))
-    offset = 0
-
-    for stage in log["stages"]:
-        h = stage.get("history", {})
-        if not h or not h.get("val_loss"): continue
-        n     = len(h["val_loss"])
-        color = colors[(stage["stage"]-1) % len(colors)]
-        src   = ("S" if stage["use_synthetic"] else "") + \
-                ("+" if stage["use_synthetic"] and stage["use_real"] else "") + \
-                ("R" if stage["use_real"] else "")
-        kinds = stage["kinds"]
-        label = f"S{stage['stage']} {'all' if kinds is None else str(kinds)[:20]} [{src}]"
-        xs    = range(offset, offset+n)
-
-        axes[0].plot(xs, h["val_loss"],   color=color, label=label, linewidth=2)
-        axes[1].plot(xs, h["center_acc"], color=color, label=label, linewidth=2)
-        axes[2].plot(xs, h["player_f1"],  color=color, label=label, linewidth=2)
-
-        if offset > 0:
-            for ax in axes: ax.axvline(offset, color="gray", linestyle="--", alpha=0.35)
-        offset += n
-
-    axes[0].set_title("Val Loss")
-    axes[1].set_title("Center Accuracy"); axes[1].set_ylim(0, 1)
-    axes[2].set_title("Player F1");       axes[2].set_ylim(0, 1)
-    for ax in axes: ax.set_xlabel("epoch (global)"); ax.legend(fontsize=6)
+        h = json.load(f)
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+    axes[0].plot(h["val_loss"], label="val loss", linewidth=2)
+    axes[0].set_title("Loss"); axes[0].legend()
+    axes[1].plot(h["val_f1"], label="val F1", linewidth=2, color="green")
+    axes[1].set_title("F1"); axes[1].set_ylim(0, 1); axes[1].legend()
+    for ax in axes: ax.set_xlabel("epoch")
     plt.tight_layout(); plt.show()
 
 
 # ── Inference ─────────────────────────────────────────────────────────────────
 
-def _predict_zone(logits_c, logits_p, zone, classes, player_thr):
-    """
-    Apply head-routing logic for a single zone.
-    Returns a label string: a card name, semicolon-separated names, or 'EMPTY'.
-    """
-    if zone == "center":
-        # center always uses center_head argmax
-        return classes[logits_c.argmax().item()]
-
-    # player zones: use player_head to count detections
-    probs_p = torch.sigmoid(logits_p)
-    n       = (probs_p >= player_thr).sum().item()
-
-    if n == 0:
-        return "EMPTY"
-    elif n == 1:
-        # single detection → center_head gives sharper identity
-        return classes[logits_c.argmax().item()]
-    else:
-        # multiple cards → player_head multi-label
-        return ";".join(classes[i] for i in range(len(classes))
-                        if probs_p[i] >= player_thr)
-
-
-def predict(image_id, crops_dir, zones, device, checkpoint="card_net.pt", player_thr=None):
-    ckpt       = torch.load(checkpoint, map_location=device)
-    classes    = ckpt["classes"]
-    player_thr = player_thr or ckpt.get("player_thr", 0.4)
-    model      = CardNet(len(classes)).to(device)
+def load_model(checkpoint, device):
+    ckpt  = torch.load(checkpoint, map_location=device)
+    model = TypeNet(len(ckpt["types"])).to(device)
     model.load_state_dict(ckpt["model"])
     model.eval()
+    return model, ckpt["types"]
 
+
+def classify_zone_mask(model, masked_rgb, device, threshold=0.5):
+    """Classify a masked zone image → list of type strings."""
+    img_pil = Image.fromarray(masked_rgb)
+    with torch.no_grad():
+        probs = torch.sigmoid(model(VAL_TFMS(img_pil).unsqueeze(0).to(device))[0])
+    return [CARD_TYPES[i] for i in range(NUM_TYPES) if probs[i] >= threshold]
+
+
+def predict_zone(zone_path, model, device, threshold=0.5):
+    """
+    Inference: run per-colour mask → classify each → prefix with colour.
+    Wild/draw_4: run combined mask, check for those two types specifically.
+    Returns ['r_5', 'g_reverse', 'wild', 'draw_4', ...]
+    """
+    img_bgr = cv2.imread(str(zone_path))
+    if img_bgr is None: return []
+    hsv     = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+    img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+
+    cards = []
+
+    for color in COLOR_RANGES:
+        mask   = _color_mask(hsv, color)
+        masked = cv2.bitwise_and(img_rgb, img_rgb, mask=mask)
+        types  = classify_zone_mask(model, masked, device, threshold)
+        for t in types:
+            cards.append(f"{color}_{t}")
+
+    # deduplicate
+    seen = set(); unique = []
+    for c in cards:
+        if c not in seen: seen.add(c); unique.append(c)
+    return unique
+
+def predict_preview(image_id, crops_dir, zones, model, device, threshold=0.5):
     fig, axes = plt.subplots(1, 5, figsize=(20, 4))
-    fig.suptitle(f"{Path(checkpoint).stem}  |  {image_id}")
-
+    fig.suptitle(f"HSV+TypeNet  |  {image_id}")
     for ax, zone in zip(axes, zones):
         crop_path = Path(crops_dir) / zone / f"{image_id}.png"
         if not crop_path.exists():
             ax.set_title(f"{zone}\n[no crop]"); ax.axis("off"); continue
-
-        img_pil = Image.open(crop_path).convert("RGB")
-        with torch.no_grad():
-            lc, lp = model(TFMS(img_pil).unsqueeze(0).to(device))
-
-        label = _predict_zone(lc[0].cpu(), lp[0].cpu(), zone, classes, player_thr)
-        ax.imshow(np.array(img_pil)); ax.axis("off")
-        ax.set_title(f"{zone}\n{label}", fontsize=9)
-
+        img = cv2.cvtColor(cv2.imread(str(crop_path)), cv2.COLOR_BGR2RGB)
+        ax.imshow(img); ax.axis("off")
+        cards = predict_zone(str(crop_path), model, device, threshold)
+        ax.set_title(f"{zone}\n{';'.join(cards) if cards else 'EMPTY'}", fontsize=9)
     plt.tight_layout(); plt.show()
 
 
 # ── GradCAM ───────────────────────────────────────────────────────────────────
 
-def show_heatmap(image_id, zone, crops_dir, device, checkpoint="card_net.pt",
-                 head="auto"):
-    """
-    GradCAM on the last conv activation.
-
-    head — 'center' : backprop through center_head argmax
-           'player' : backprop through player_head max activation
-           'auto'   : center_head for center zone, player_head otherwise
-    """
-    ckpt    = torch.load(checkpoint, map_location=device)
-    classes = ckpt["classes"]
-    model   = CardNet(len(classes)).to(device)
-    model.load_state_dict(ckpt["model"])
-    model.eval()
-
+def show_heatmap(image_id, zone, color, crops_dir, model, device):
+    """GradCAM on a specific colour mask of a zone."""
     crop_path = Path(crops_dir) / zone / f"{image_id}.png"
     if not crop_path.exists():
         print(f"[warn] not found: {crop_path}"); return
 
-    img_pil = Image.open(crop_path).convert("RGB")
-    img_t   = TFMS(img_pil).unsqueeze(0).to(device)
+    img_bgr = cv2.imread(str(crop_path))
+    hsv     = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+    img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+    mask    = _color_mask(hsv, color)
+    masked  = cv2.bitwise_and(img_rgb, img_rgb, mask=mask)
+    img_pil = Image.fromarray(masked)
+
+    img_t = VAL_TFMS(img_pil).unsqueeze(0).to(device)
 
     saved = {}
-    def fwd(m, i, o):
-        saved["act"] = o; o.retain_grad()
-    handle = model.backbone[-1].register_forward_hook(fwd)
+    def fwd(m, i, o): saved["act"] = o; o.retain_grad()
+    # hook last ResBlock's output (layer3[-1])
+    handle = model.layer3[-1].register_forward_hook(fwd)
 
-    lc, lp = model(img_t)
-
-    use_center = (head == "center") or (head == "auto" and zone == "center")
-    if use_center:
-        pred_idx = lc[0].argmax().item()
-        model.zero_grad(); lc[0, pred_idx].backward()
-        pred_name = f"center_head: {classes[pred_idx]}"
-    else:
-        pred_idx = lp[0].argmax().item()
-        model.zero_grad(); lp[0, pred_idx].backward()
-        pred_name = f"player_head: {classes[pred_idx]}"
-
+    logits  = model(img_t)
+    pred_idx = logits[0].argmax().item()
+    model.zero_grad()
+    logits[0, pred_idx].backward()
     handle.remove()
 
     act = saved["act"].squeeze(0)
@@ -509,31 +418,23 @@ def show_heatmap(image_id, zone, crops_dir, device, checkpoint="card_net.pt",
                     .resize(img_pil.size, Image.BILINEAR))
 
     fig, axes = plt.subplots(1, 3, figsize=(13, 4))
-    fig.suptitle(f"GradCAM  |  {image_id}  |  {zone}  |  {pred_name}")
-    axes[0].imshow(img_pil);                                             axes[0].set_title("original")
+    fig.suptitle(f"GradCAM | {image_id} | {zone} | {color} mask | pred: {CARD_TYPES[pred_idx]}")
+    axes[0].imshow(masked);                                              axes[0].set_title("masked zone")
     axes[1].imshow(w_up, cmap="hot");                                    axes[1].set_title("GradCAM")
-    axes[2].imshow(img_pil); axes[2].imshow(w_up, cmap="hot", alpha=0.5); axes[2].set_title("overlay")
+    axes[2].imshow(masked); axes[2].imshow(w_up, cmap="hot", alpha=0.5); axes[2].set_title("overlay")
     for ax in axes: ax.axis("off")
     plt.tight_layout(); plt.show()
-    print(f"Predicted: {pred_name}")
 
 
 # ── Submission ────────────────────────────────────────────────────────────────
 
 def generate_submission(test_dir, crops_dir, zones, rotate, device,
-                        checkpoint="card_net.pt", player_thr=None,
+                        checkpoint="type_net.pt", threshold=0.5,
                         player_detector=None, output_path="submission.csv"):
-    ckpt       = torch.load(checkpoint, map_location=device)
-    classes    = ckpt["classes"]
-    player_thr = player_thr or ckpt.get("player_thr", 0.4)
-    model      = CardNet(len(classes)).to(device)
-    model.load_state_dict(ckpt["model"])
-    model.eval()
-
+    model, _ = load_model(checkpoint, device)
     test_dir  = Path(test_dir)
     crops_dir = Path(crops_dir)
-    for zone in zones:
-        (crops_dir / zone).mkdir(parents=True, exist_ok=True)
+    for zone in zones: (crops_dir / zone).mkdir(parents=True, exist_ok=True)
 
     rows = []
     for img_path in sorted(p for p in test_dir.iterdir()
@@ -542,7 +443,6 @@ def generate_submission(test_dir, crops_dir, zones, rotate, device,
         img_cv   = cv2.imread(str(img_path))
         if img_cv is None: continue
         H, W = img_cv.shape[:2]
-
         for zone, (x, y, w, h) in zones.items():
             crop = img_cv[max(0,y):min(H,y+h), max(0,x):min(W,x+w)]
             if crop.size == 0: continue
@@ -551,37 +451,27 @@ def generate_submission(test_dir, crops_dir, zones, rotate, device,
 
         active = (player_detector(str(img_path)) or "p1") if player_detector else "p1"
 
-        preds_c, preds_p = {}, {}
-        for zone in zones:
-            p = crops_dir / zone / f"{image_id}.png"
-            if not p.exists(): continue
-            with torch.no_grad():
-                lc, lp = model(TFMS(Image.open(p).convert("RGB")).unsqueeze(0).to(device))
-                preds_c[zone] = lc[0].cpu()
-                preds_p[zone] = lp[0].cpu()
-
-        center_card = _predict_zone(
-            preds_c.get("center", torch.zeros(len(classes))),
-            preds_p.get("center", torch.zeros(len(classes))),
-            "center", classes, player_thr,
-        )
+        center_cards = predict_zone(str(crops_dir/"center"/f"{image_id}.png"),
+                                     model, device, threshold)
+        center_card  = center_cards[0] if center_cards else "EMPTY"
 
         player_cards = []
         for i in range(1, 5):
-            z = f"player{i}"
-            if z not in preds_c:
-                player_cards.append("EMPTY"); continue
-            player_cards.append(
-                _predict_zone(preds_c[z], preds_p[z], z, classes, player_thr)
-            )
+            zp = crops_dir / f"player{i}" / f"{image_id}.png"
+            if zp.exists():
+                cards = predict_zone(str(zp), model, device, threshold)
+                player_cards.append(";".join(cards) if cards else "EMPTY")
+            else:
+                player_cards.append("EMPTY")
 
         rows.append({"image_id": image_id, "center_card": center_card,
-                     "active_player": active, "player_1_cards": player_cards[0],
-                     "player_2_cards": player_cards[1], "player_3_cards": player_cards[2],
-                     "player_4_cards": player_cards[3]})
+                     "active_player": active,
+                     "player_1_cards": player_cards[0], "player_2_cards": player_cards[1],
+                     "player_3_cards": player_cards[2], "player_4_cards": player_cards[3]})
 
-    df_out = pd.DataFrame(rows, columns=["image_id","center_card","active_player",
-                          "player_1_cards","player_2_cards","player_3_cards","player_4_cards"])
+    df_out = pd.DataFrame(rows, columns=[
+        "image_id","center_card","active_player",
+        "player_1_cards","player_2_cards","player_3_cards","player_4_cards"])
     df_out.to_csv(output_path, index=False)
     print(f"Saved {len(df_out)} rows → {output_path}")
     print(df_out.head())

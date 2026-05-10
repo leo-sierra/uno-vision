@@ -1,19 +1,13 @@
 """
-Synthetic zone image generator with two improvements over the previous version:
+Synthetic HSV-masked zone generator.
 
-  1. Balanced card sampling — every card class is used roughly equally
-     across all generated images. Tracks per-card usage and picks
-     least-used cards first.
-
-  2. Real-crop augmentation — instead of always starting from an empty
-     zone background, optionally start from a real player zone crop that
-     already contains 1, 2 or 3 cards, then paste 1+ extra cards on top
-     to reach the target count for the kind. The real cards bring real
-     lighting, perspective and wear that pure compositing can't simulate.
-
-The kind spec maps each curriculum kind to (target_n_cards, bg_type).
-For each generated image we choose how many cards to "pre-load" from
-real crops (0..target_n-1) and how many to add synthetically.
+Pipeline:
+  1. convert_cards_to_hsv  — take card crops → apply each colour mask
+                              → save binary/masked versions to hsv/cards/<color>/
+  2. build_zone_pools      — collect empty zone crops as backgrounds
+  3. generate_synthetic    — paste HSV-masked cards onto HSV-masked empty zone backgrounds
+                              → all images are white-on-black (same domain as real HSV extracts)
+  4. load / preview helpers
 """
 
 import math
@@ -26,15 +20,23 @@ import numpy as np
 import matplotlib.pyplot as plt
 import pandas as pd
 import torch
-from PIL import Image, ImageEnhance, ImageFilter
+from PIL import Image, ImageFilter
 
 
-CARD_W, CARD_H = 350, 540
+# ── HSV colour ranges (must match crop.py) ────────────────────────────────────
 
-CSV_COLUMNS = [
-    "image_id", "center_card", "active_player",
-    "player_1_cards", "player_2_cards", "player_3_cards", "player_4_cards",
-]
+COLOR_RANGES = {
+    "r": [((0, 160, 230), (5, 255, 255)),
+          ((175, 175, 210), (180, 255, 255))],
+    "b": [((95, 80, 80), (120, 255, 255))],
+    "g": [((45, 80, 140), (70, 255, 255))],
+    "y": [((20, 135, 220), (30, 255, 255))],
+}
+
+MORPH_SIZE = 5
+
+CARD_TYPES  = ["0","1","2","3","4","5","6","7","8","9",
+               "draw_2","reverse","skip","wild", "draw_4"]
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -45,68 +47,97 @@ def _parse(cell):
     return [] if s in ("", "EMPTY") else [t.strip() for t in s.split(";") if t.strip()]
 
 
-def build_zone_pools(df, crops_dir, player_cols, max_existing=3):
-    """
-    Group all real player zone crops by (bg_type, n_existing_cards).
+def _color_mask(hsv, color):
+    mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
+    for lo, hi in COLOR_RANGES[color]:
+        mask = cv2.bitwise_or(mask, cv2.inRange(hsv, np.array(lo), np.array(hi)))
+    hk = cv2.getStructuringElement(cv2.MORPH_RECT, (MORPH_SIZE, 1))
+    vk = cv2.getStructuringElement(cv2.MORPH_RECT, (1, MORPH_SIZE))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, hk)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, vk)
+    return mask
 
-    Returns dict: { (bg_type, n_existing) : [(path, [card_names]), ...] }
-      bg_type     — 'clean' (L10007/8xx) or 'noisy' (L10009xx)
-      n_existing  — 0 (empty), 1 (single), 2 (double), 3 (triple)
 
-    These are used as "starting backgrounds" — pure-synthetic images use
-    n_existing=0 (empty zones), augmented images use n_existing=1..max_existing.
+# ── 1. Convert card crops to HSV-masked versions ─────────────────────────────
+
+def convert_cards_to_hsv(cards_dir, hsv_cards_dir):
     """
-    pools     = {}
+    Apply combined colour mask (union of R+G+B+Y) to each card crop.
+    Saves masked card (colours on black bg) to hsv_cards_dir/<card_name>.png
+    Wild and draw_4 included — their coloured portions are captured.
+    """
+    cards_dir     = Path(cards_dir)
+    hsv_cards_dir = Path(hsv_cards_dir)
+    hsv_cards_dir.mkdir(parents=True, exist_ok=True)
+
+    card_paths = sorted(
+        list(cards_dir.glob("*.png")) +
+        list(cards_dir.glob("*.jpg")) +
+        list(cards_dir.glob("*.jpeg"))
+    )
+    if not card_paths:
+        print(f"[warn] no card crops in {cards_dir}"); return
+
+    total = 0
+    for p in card_paths:
+        img_bgr = cv2.imread(str(p))
+        if img_bgr is None: continue
+        hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+
+        # combined mask: union of all 4 colour ranges
+        mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
+        for color in COLOR_RANGES:
+            mask = cv2.bitwise_or(mask, _color_mask(hsv, color))
+
+        masked = cv2.bitwise_and(img_bgr, img_bgr, mask=mask)
+        cv2.imwrite(str(hsv_cards_dir / f"{p.stem}.png"), masked)
+        total += 1
+
+    print(f"Converted {total} cards → {hsv_cards_dir}")
+
+
+# ── 2. Background pools ──────────────────────────────────────────────────────
+
+def build_bg_pools(df, crops_dir, player_cols):
+    """Collect EMPTY zone crops as backgrounds. Returns (clean, noisy) path lists."""
+    clean, noisy = [], []
     crops_dir = Path(crops_dir)
-
     for _, row in df.iterrows():
         iid = str(row["image_id"])
-        bg  = "noisy" if iid.startswith("L10009") else "clean"
         for i, col in enumerate(player_cols, 1):
-            cards = _parse(row[col])
-            n     = len(cards)
-            if n > max_existing: continue
-            p = crops_dir / f"player{i}" / f"{iid}.png"
-            if p.exists():
-                pools.setdefault((bg, n), []).append((p, cards))
-
-    print("Zone pools (bg_type, n_existing) → count:")
-    for k in sorted(pools):
-        print(f"  {k}: {len(pools[k])}")
-    return pools
+            if not _parse(row[col]):
+                p = crops_dir / f"player{i}" / f"{iid}.png"
+                if p.exists():
+                    (noisy if iid.startswith("L10009") else clean).append(p)
+    print(f"Backgrounds — clean: {len(clean)}  noisy: {len(noisy)}")
+    return clean, noisy
 
 
-# ── Card augmentation ─────────────────────────────────────────────────────────
+# ── Card augmentation (perspective, blur, rotation) ───────────────────────────
 
-def _persp_warp(card_pil, strength, rng):
-    img    = np.array(card_pil)
-    h, w   = img.shape[:2]
-    d      = max(1, int(min(w, h) * strength))
-    src    = np.float32([[0,0],[w,0],[w,h],[0,h]])
-    dst    = np.float32([
+def _persp_warp(img_bgr, strength, rng):
+    h, w = img_bgr.shape[:2]
+    d    = max(1, int(min(w, h) * strength))
+    src  = np.float32([[0,0],[w,0],[w,h],[0,h]])
+    dst  = np.float32([
         [rng.randint(0,d),   rng.randint(0,d)],
         [w-rng.randint(0,d), rng.randint(0,d)],
         [w-rng.randint(0,d), h-rng.randint(0,d)],
         [rng.randint(0,d),   h-rng.randint(0,d)],
     ])
     M = cv2.getPerspectiveTransform(src, dst)
-    return Image.fromarray(cv2.warpPerspective(img, M, (w, h)))
+    return cv2.warpPerspective(img_bgr, M, (w, h))
 
 
-def _color_jitter(card_pil, rng,
-                  brightness_range=(0.7, 1.3),
-                  contrast_range=(0.8, 1.2),
-                  saturation_range=(0.7, 1.3)):
-    rgb = card_pil.convert("RGB")
-    rgb = ImageEnhance.Brightness(rgb).enhance(rng.uniform(*brightness_range))
-    rgb = ImageEnhance.Contrast(rgb).enhance(rng.uniform(*contrast_range))
-    rgb = ImageEnhance.Color(rgb).enhance(rng.uniform(*saturation_range))
-    out = rgb.convert("RGBA")
-    out.putalpha(card_pil.split()[3])
-    return out
+def _tiny_blur(img_bgr, rng, max_k=3):
+    """Occasional light blur."""
+    if rng.random() < 0.3:
+        k = rng.choice([1, 3])
+        img_bgr = cv2.GaussianBlur(img_bgr, (k, k), 0)
+    return img_bgr
 
 
-# ── Overlap & placement ───────────────────────────────────────────────────────
+# ── Overlap check ─────────────────────────────────────────────────────────────
 
 def _overlap(b1, b2):
     ix1 = max(b1[0],b2[0]); iy1 = max(b1[1],b2[1])
@@ -133,32 +164,59 @@ def _find_pos(bW, bH, cW, cH, placed, max_overlap, max_tries, rng):
     return px, py, (px, py, px+cW, py+cH)
 
 
-def _paste(bg_pil, card_pil, px, py, angle):
-    card = card_pil.copy()
+def _paste_masked(bg_bgr, card_bgr, px, py, angle, rng):
+    """
+    Paste an HSV-masked card (colour on black) onto a masked background.
+    Uses the card's non-black pixels as the paste mask.
+    """
+    # augment card
+    card_bgr = _persp_warp(card_bgr, 0.05, rng)
+    card_bgr = _tiny_blur(card_bgr, rng)
+
+    # rotation
     if angle != 0:
-        card = card.rotate(angle, expand=True, fillcolor=(0,0,0,0))
-    mask   = card.split()[3].filter(ImageFilter.GaussianBlur(1))
-    bW, bH = bg_pil.size
-    cW, cH = card.size
+        pil = Image.fromarray(cv2.cvtColor(card_bgr, cv2.COLOR_BGR2RGB))
+        pil = pil.rotate(angle, expand=True, fillcolor=(0, 0, 0))
+        card_bgr = cv2.cvtColor(np.array(pil), cv2.COLOR_RGB2BGR)
+
+    cH, cW = card_bgr.shape[:2]
+    bH, bW = bg_bgr.shape[:2]
+
+    # clamp position
     px = max(-cW//3, min(px, bW - 2*cW//3))
     py = max(-cH//3, min(py, bH - 2*cH//3))
-    result = bg_pil.copy()
-    result.paste(card.convert("RGB"), (px, py), mask)
+
+    # compute paste region (handle negative px/py)
+    sx = max(0, -px); sy = max(0, -py)
+    dx = max(0, px);  dy = max(0, py)
+    ew = min(cW - sx, bW - dx)
+    eh = min(cH - sy, bH - dy)
+    if ew <= 0 or eh <= 0: return bg_bgr
+
+    card_region = card_bgr[sy:sy+eh, sx:sx+ew]
+    # mask = any non-black pixel in the card
+    gray = cv2.cvtColor(card_region, cv2.COLOR_BGR2GRAY)
+    _, mask = cv2.threshold(gray, 10, 255, cv2.THRESH_BINARY)
+
+    result = bg_bgr.copy()
+    roi    = result[dy:dy+eh, dx:dx+ew]
+    # paste card where mask is non-zero
+    roi[mask > 0] = card_region[mask > 0]
+    result[dy:dy+eh, dx:dx+ew] = roi
     return result
 
 
 # ── Balanced card picker ──────────────────────────────────────────────────────
 
 class _BalancedPicker:
-    """Pick cards weighted inversely to past usage so all classes are used equally."""
     def __init__(self, names, rng):
         self.use   = {n: 0 for n in names}
         self.names = list(names)
         self.rng   = rng
 
     def pick(self, n, avoid=None):
-        avoid    = set(avoid or [])
-        chosen   = []
+        avoid  = set(avoid or [])
+        chosen = []
         for _ in range(n):
             available = [name for name in self.names
                          if name not in avoid and name not in chosen]
@@ -170,146 +228,118 @@ class _BalancedPicker:
         return chosen
 
 
-# ── Generate ──────────────────────────────────────────────────────────────────
+# ── 3. Generate synthetic HSV-masked zones ────────────────────────────────────
 
-# kind → (target n cards, bg type)
-KIND_SPEC = {
-    "SINGLE":       (1, "clean"),
-    "SINGLE_NOISE": (1, "noisy"),
-    "DOUBLE":       (2, "clean"),
-    "DOUBLE_NOISE": (2, "noisy"),
-    "TRIPLE":       (3, "clean"),
-    "TRIPLE_NOISE": (3, "noisy"),
-    "QUAD":         (4, "clean"),
-}
+CSV_COLUMNS = [
+    "image_id", "center_card", "active_player",
+    "player_1_cards", "player_2_cards", "player_3_cards", "player_4_cards",
+]
 
 
-def generate_synthetic(cards_dir, output_dir, class_to_idx, card_classes,
-                        zone_pools,
+def generate_synthetic(hsv_cards_dir, output_dir,
+                        clean_bg_paths=None, noisy_bg_paths=None,
                         n_per_kind=None,
-                        max_angle=10, max_overlap=0.8, max_tries=30,
-                        persp_strength=0.07,
-                        brightness_range=(0.7, 1.3),
-                        contrast_range=(0.8, 1.2),
-                        saturation_range=(0.7, 1.3),
+                        max_angle=8, max_overlap=0.8, max_tries=30,
                         seed=42):
     """
-    zone_pools — from build_zone_pools(); maps (bg_type, n_existing) → samples.
-
-    For each kind to generate, picks a random (n_existing, to_add) split:
-      DOUBLE  → either (0, 2)            empty bg + 2 cards
-                or     (1, 1)            real single zone + 1 added card
-      TRIPLE  → (0, 3) or (1, 2) or (2, 1)
-      QUAD    → (0, 4) or (1, 3) or (2, 2) or (3, 1)
-
-    Cards are picked with balanced sampling — classes used least so far
-    are preferred, so all 54 classes appear in roughly equal counts.
+    Generate synthetic HSV-masked zones from HSV-masked card crops.
+    All cards in one folder — wild and draw_4 included.
+    Labels are types only: 0-9, skip, reverse, draw_2, wild, draw_4.
     """
     if n_per_kind is None:
         n_per_kind = {
-            "SINGLE": 600, "SINGLE_NOISE": 400,
-            "DOUBLE": 400, "DOUBLE_NOISE": 300,
-            "TRIPLE": 250, "TRIPLE_NOISE": 200,
-            "QUAD":   150,
+            "SINGLE": 1500, "SINGLE_NOISE": 1000,
+            "DOUBLE": 800,  "DOUBLE_NOISE": 500,
+            "TRIPLE": 400,  "TRIPLE_NOISE": 300,
         }
 
-    output_dir = Path(output_dir)
-    cards_dir  = Path(cards_dir)
+    clean_bg_paths = list(clean_bg_paths or [])
+    noisy_bg_paths = list(noisy_bg_paths or [])
+    hsv_cards_dir  = Path(hsv_cards_dir)
+    output_dir     = Path(output_dir)
 
-    # load card images
+    # load all HSV-masked cards (flat folder, no colour subfolders)
     cache = {}
-    card_paths = sorted(cards_dir.glob("*.png")) + sorted(cards_dir.glob("*.jpg")) + sorted(cards_dir.glob("*.jpeg"))
-    for p in card_paths:
-        img = cv2.imread(str(p), cv2.IMREAD_UNCHANGED)
-        if img is None: continue
-        if img.ndim == 2 or img.shape[2] == 3:
-            # JPG has no alpha — add a fully opaque alpha channel
-            img = cv2.cvtColor(img, cv2.COLOR_BGR2BGRA)
-        arr = cv2.cvtColor(img, cv2.COLOR_BGRA2RGBA)
-        cache[p.stem] = Image.fromarray(arr)
+    for p in sorted(hsv_cards_dir.glob("*.png")):
+        img = cv2.imread(str(p))
+        if img is not None:
+            cache[p.stem] = img
     if not cache:
-        print("[warn] no card crops"); return
+        print("[warn] no HSV cards"); return
+
+    # map card name → type label
+    def card_to_type(name):
+        if name in ("wild", "draw_4"): return name
+        parts = name.split("_", 1)
+        return parts[1] if len(parts) == 2 else name
+
+    KIND_SPEC = {
+        "SINGLE":       (1, clean_bg_paths),
+        "SINGLE_NOISE": (1, noisy_bg_paths),
+        "DOUBLE":       (2, clean_bg_paths),
+        "DOUBLE_NOISE": (2, noisy_bg_paths),
+        "TRIPLE":       (3, clean_bg_paths),
+        "TRIPLE_NOISE": (3, noisy_bg_paths),
+    }
 
     rng    = random.Random(seed)
     picker = _BalancedPicker(cache.keys(), rng)
     rows   = []
 
-    for kind, (target_n, bg_type) in KIND_SPEC.items():
+    for kind, (n_cards, bg_pool) in KIND_SPEC.items():
         n = n_per_kind.get(kind, 0)
         if n == 0: continue
-
-        # find all valid (n_existing, to_add) combinations for this kind
-        options = [
-            (n_existing, target_n - n_existing)
-            for n_existing in range(target_n)         # must add ≥1 card
-            if (bg_type, n_existing) in zone_pools
-            and len(zone_pools[(bg_type, n_existing)]) > 0
-        ]
-        if not options:
-            print(f"  [skip] {kind} — no compatible zone pools"); continue
+        if not bg_pool:
+            print(f"  [skip] {kind} — no backgrounds"); continue
 
         (output_dir / kind).mkdir(parents=True, exist_ok=True)
-        used_options = Counter()
 
         for i in range(n):
-            n_existing, to_add = rng.choice(options)
-            used_options[(n_existing, to_add)] += 1
+            # mask the background with combined HSV mask
+            bg_bgr = cv2.imread(str(rng.choice(bg_pool)))
+            if bg_bgr is None: continue
+            bg_hsv = cv2.cvtColor(bg_bgr, cv2.COLOR_BGR2HSV)
+            bg_mask = np.zeros(bg_hsv.shape[:2], dtype=np.uint8)
+            for color in COLOR_RANGES:
+                bg_mask = cv2.bitwise_or(bg_mask, _color_mask(bg_hsv, color))
+            bg_masked = cv2.bitwise_and(bg_bgr, bg_bgr, mask=bg_mask)
 
-            bg_path, existing_cards = rng.choice(zone_pools[(bg_type, n_existing)])
-            bg_cv  = cv2.imread(str(bg_path))
-            if bg_cv is None: continue
-            bg_pil = Image.fromarray(cv2.cvtColor(bg_cv, cv2.COLOR_BGR2RGB))
-            bW, bH = bg_pil.size
+            bH, bW = bg_masked.shape[:2]
+            chosen = picker.pick(n_cards)
+            placed = []
+            composite = bg_masked.copy()
 
-            added = picker.pick(to_add, avoid=existing_cards)
-            if len(added) < to_add: continue
-
-            composite = bg_pil
-            placed    = []                  # bounding boxes for added cards only
-            for name in added:
-                card = _persp_warp(cache[name], persp_strength, rng)
-                card = _color_jitter(card, rng,
-                                      brightness_range=brightness_range,
-                                      contrast_range=contrast_range,
-                                      saturation_range=saturation_range)
-                angle  = rng.uniform(-max_angle, max_angle) if max_angle else 0
-                cW, cH = _rotated_size(CARD_W, CARD_H, angle)
-                px, py, box = _find_pos(bW, bH, cW, cH, placed,
+            for name in chosen:
+                card_bgr = cache[name]
+                cH, cW   = card_bgr.shape[:2]
+                angle    = rng.uniform(-max_angle, max_angle) if max_angle else 0
+                rcW, rcH = _rotated_size(cW, cH, angle)
+                px, py, box = _find_pos(bW, bH, rcW, rcH, placed,
                                          max_overlap, max_tries, rng)
                 placed.append(box)
-                composite = _paste(composite, card, px, py, angle)
+                composite = _paste_masked(composite, card_bgr, px, py, angle, rng)
 
-            img_id    = f"{i:05d}"
-            composite.save(str(output_dir / kind / f"{img_id}.png"))
+            img_id = f"{i:05d}"
+            cv2.imwrite(str(output_dir / kind / f"{img_id}.png"), composite)
 
-            all_cards = list(existing_cards) + added
-            cards_str = ";".join(all_cards) if all_cards else "EMPTY"
+            types     = [card_to_type(name) for name in chosen]
+            types_str = ";".join(sorted(types)) if types else "EMPTY"
             rows.append({
-                "image_id":       f"{kind}/{img_id}",
-                "center_card":    "EMPTY",
-                "active_player":  "p1",
-                "player_1_cards": cards_str,
-                "player_2_cards": "EMPTY",
-                "player_3_cards": "EMPTY",
-                "player_4_cards": "EMPTY",
+                "filename":   f"{kind}/{img_id}.png",
+                "card_types": types_str,
             })
 
-        breakdown = ", ".join(f"({e}+{a}):{c}" for (e,a), c in sorted(used_options.items()))
-        print(f"  {kind}: {n} images  [{breakdown}]")
+        print(f"  {kind}: {n} images")
 
     csv_path = output_dir / "synthetic.csv"
-    pd.DataFrame(rows, columns=CSV_COLUMNS).to_csv(csv_path, index=False)
-
+    pd.DataFrame(rows).to_csv(csv_path, index=False)
     print(f"\nWrote {len(rows)} rows → {csv_path}")
-    print(f"Card use counts — min: {min(picker.use.values())}  "
-          f"max: {max(picker.use.values())}  "
-          f"mean: {sum(picker.use.values())/len(picker.use):.1f}")
+    print(f"Card balance — min: {min(picker.use.values())}  "
+          f"max: {max(picker.use.values())}")
 
 
-# ── Load ──────────────────────────────────────────────────────────────────────
-
-def load_synthetic_samples(synthetic_dir, class_to_idx, num_classes, size=None):
-    """Read synthetic.csv → (img_path, kind_tag, multi_hot, weight). size = subsample."""
+def load_synthetic_samples(synthetic_dir, num_types=len(CARD_TYPES), size=None):
+    """Read synthetic.csv → (img_path, kind_tag, multi_hot, weight)."""
     synthetic_dir = Path(synthetic_dir)
     csv_path      = synthetic_dir / "synthetic.csv"
     if not csv_path.exists():
@@ -323,72 +353,51 @@ def load_synthetic_samples(synthetic_dir, class_to_idx, num_classes, size=None):
     raw       = []
     for _, row in df.iterrows():
         img_id   = str(row["image_id"])
+        # kind = first part of path: "SINGLE/r/00001" → "SINGLE"
         kind_tag = img_id.split("/")[0]
         img_path = synthetic_dir / f"{img_id}.png"
         if not img_path.exists(): continue
-        cards = _parse(row["player_1_cards"])
-        raw.append((img_path, kind_tag, cards))
-        for c in cards: card_freq[c] += 1
+        types = _parse(row["player_1_cards"])
+        raw.append((img_path, kind_tag, types))
+        for t in types: card_freq[t] += 1
 
     samples = []
-    for img_path, kind_tag, cards in raw:
-        mh = torch.zeros(num_classes, dtype=torch.float32)
-        for c in cards:
-            if c in class_to_idx: mh[class_to_idx[c]] = 1.0
-        w = 1.0 / min((card_freq[c] for c in cards if c in class_to_idx), default=1) \
-            if cards else 1.0
+    for img_path, kind_tag, types in raw:
+        mh = torch.zeros(num_types, dtype=torch.float32)
+        for t in types:
+            if t in TYPE_TO_IDX: mh[TYPE_TO_IDX[t]] = 1.0
+        w = 1.0 / min((card_freq[t] for t in types if t in TYPE_TO_IDX), default=1) \
+            if types else 1.0
         samples.append((img_path, kind_tag, mh, w))
 
     print(f"Loaded {len(samples)} synthetic samples")
     return samples
 
 
-# ── Distributions ─────────────────────────────────────────────────────────────
+# ── 5. Preview ────────────────────────────────────────────────────────────────
 
-def plot_distributions(real_samples, synthetic_samples, card_classes):
-    """Histograms of zone kinds and card frequencies for real vs synthetic."""
-    def kind_counts(samples):
-        c = Counter()
-        for _, kind, _, _ in samples:
-            c[kind.replace("_NOISE", "")] += 1
-        return c
+def hsv_cards_preview(hsv_cards_dir, n=8):
+    """Show n random HSV-masked card crops across all colours."""
+    hsv_cards_dir = Path(hsv_cards_dir)
+    all_imgs = []
+    for color_dir in sorted(hsv_cards_dir.iterdir()):
+        if color_dir.is_dir():
+            all_imgs.extend(color_dir.glob("*.png"))
+    if not all_imgs:
+        print("[warn] no HSV card crops"); return
 
-    def card_counts(samples):
-        c = Counter()
-        for _, _, label, _ in samples:
-            for i, v in enumerate(label):
-                if v > 0: c[card_classes[i]] += 1
-        return c
-
-    kinds = ["EMPTY", "SINGLE", "DOUBLE", "TRIPLE", "QUAD"]
-    fig, axes = plt.subplots(2, 2, figsize=(18, 10))
-
-    for ax, samples, title in [
-        (axes[0,0], real_samples,      "Real — zone kinds"),
-        (axes[0,1], synthetic_samples, "Synthetic — zone kinds"),
-    ]:
-        kc = kind_counts(samples)
-        bars = ax.bar(kinds, [kc.get(k, 0) for k in kinds],
-                      color=["grey","steelblue","orange","green","red"])
-        ax.bar_label(bars); ax.set_title(title); ax.set_ylabel("count")
-
-    for ax, samples, title in [
-        (axes[1,0], real_samples,      "Real — card frequency"),
-        (axes[1,1], synthetic_samples, "Synthetic — card frequency"),
-    ]:
-        cc = card_counts(samples)
-        vals = [cc.get(c, 0) for c in card_classes]
-        ax.bar(range(len(card_classes)), vals)
-        ax.set_xticks(range(len(card_classes)))
-        ax.set_xticklabels(card_classes, rotation=90, fontsize=6)
-        ax.set_title(title); ax.set_ylabel("occurrences")
-
-    plt.tight_layout(); plt.show()
+    chosen = random.sample(all_imgs, min(n, len(all_imgs)))
+    fig, axes = plt.subplots(1, len(chosen), figsize=(3*len(chosen), 4))
+    if len(chosen) == 1: axes = [axes]
+    for ax, p in zip(axes, chosen):
+        ax.imshow(cv2.cvtColor(cv2.imread(str(p)), cv2.COLOR_BGR2RGB))
+        ax.set_title(f"{p.parent.name}/{p.stem}", fontsize=7)
+        ax.axis("off")
+    plt.suptitle("HSV-masked card crops"); plt.tight_layout(); plt.show()
 
 
-# ── Preview ───────────────────────────────────────────────────────────────────
-
-def synthetic_preview(synthetic_dir, n=6):
+def synthetic_preview(synthetic_dir, n=8):
+    """Show n random synthetic HSV-masked zone images."""
     synthetic_dir = Path(synthetic_dir)
     csv_path      = synthetic_dir / "synthetic.csv"
     if not csv_path.exists():
@@ -397,11 +406,10 @@ def synthetic_preview(synthetic_dir, n=6):
     df = pd.read_csv(csv_path).sample(min(n, len(pd.read_csv(csv_path))), random_state=0)
     fig, axes = plt.subplots(1, len(df), figsize=(4*len(df), 4))
     if len(df) == 1: axes = [axes]
-
     for ax, (_, row) in zip(axes, df.iterrows()):
         img_p = synthetic_dir / f"{row['image_id']}.png"
-        if img_p.exists(): ax.imshow(Image.open(img_p).convert("RGB"))
-        ax.set_title(f"{row['image_id'].split('/')[0]}\n{row['player_1_cards']}", fontsize=8)
+        if img_p.exists():
+            ax.imshow(cv2.cvtColor(cv2.imread(str(img_p)), cv2.COLOR_BGR2RGB))
+        ax.set_title(f"{row['image_id'].split('/')[0]}\n{row['player_1_cards']}", fontsize=7)
         ax.axis("off")
-
-    plt.suptitle("Synthetic samples"); plt.tight_layout(); plt.show()
+    plt.suptitle("Synthetic HSV-masked zones"); plt.tight_layout(); plt.show()
