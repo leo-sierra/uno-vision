@@ -1,5 +1,4 @@
 import json
-import random
 from pathlib import Path
 
 import cv2
@@ -13,7 +12,7 @@ from torch.utils.data import Dataset, DataLoader
 from torchvision import transforms
 from PIL import Image
 
-from V12.data import COLORS, ZONES, ROTATE, crop_image, _hsv_mask
+from V13.data import COLORS, ZONES, ROTATE, _hsv_mask
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -42,7 +41,7 @@ VAL_TFMS = transforms.Compose([
 
 class MaskDataset(Dataset):
     """
-    Loads binary mask images + multi-label targets.
+    Loads binary mask images + multi‑label targets.
 
     The DataFrame must have columns:
         filename | m_label | dir   (dir = folder that contains the file)
@@ -109,15 +108,19 @@ class TypeNet(nn.Module):
 def _focal_loss(logits, y):
     p   = torch.sigmoid(logits)
     bce = F.binary_cross_entropy_with_logits(logits, y, reduction="none")
-    pt  = y * p + (1 - y) * (1 - p)
+    pt  = y * p + (1 - y) * (1 - p)  # p_t
     return ((1 - pt).pow(2) * bce).sum() / y.sum().clamp(min=1)
 
 
 def train(real_csv, real_dir, device,
           synth_csv=None, synth_dir=None,
-          epochs=50, batch_size=128, lr=3e-3, patience=15,
+          epochs=50, batch_size=128, lr=3e-3, patience=20,
           save_prefix="type_net"):
+    """
+    Train TypeNet on real (and optionally synthetic) binary masks.
 
+    Returns the trained model (the one with the best F1 on validation).
+    """
     df_real       = pd.read_csv(real_csv);  df_real["dir"]  = str(real_dir)
     if synth_csv and synth_dir:
         df_synth  = pd.read_csv(synth_csv); df_synth["dir"] = str(synth_dir)
@@ -125,6 +128,7 @@ def train(real_csv, real_dir, device,
     else:
         df = df_real
 
+    # 80/20 split, fixed seed
     train_df = df.sample(frac=0.8, random_state=42)
     val_df   = df.drop(train_df.index)
 
@@ -202,10 +206,14 @@ def train(real_csv, real_dir, device,
 
     with open(f"{save_prefix}_log.json", "w") as f:
         json.dump(history, f)
+
+    # Load best F1 model for return
+    model.load_state_dict(torch.load(f"{save_prefix}_best_f1.pt", map_location=device))
     return model
 
 
 def plot_history(log_path="type_net_log.json"):
+    """Plot training/validation loss and F1 score."""
     with open(log_path) as f:
         h = json.load(f)
     epochs = range(1, len(h["train_loss"]) + 1)
@@ -298,7 +306,7 @@ def generate_submission(test_dir, device,
                         player_detector=None,
                         output_path="submission.csv"):
     """
-    Iterate over test images, crop zones with crop_image, predict cards per zone,
+    Iterate over test images, crop zones, predict cards per zone,
     and write submission.csv.
     """
     model = TypeNet().to(device)
@@ -326,7 +334,9 @@ def generate_submission(test_dir, device,
                 crop = cv2.rotate(crop, ROTATE[zone])
             zone_crops[zone] = crop
 
-        active = (player_detector(str(img_path)) or "p1") if player_detector else "p1"
+        active = "p1"
+        if player_detector is not None:
+            active = player_detector(str(img_path))
 
         # Center card (single card expected)
         center_cards = predict_zone(zone_crops.get("center", np.zeros((1, 1, 3), dtype=np.uint8)),

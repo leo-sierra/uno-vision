@@ -32,7 +32,6 @@ ROTATE = {
 
 COLORS = list(COLOR_RANGES.keys())   # ["r", "b", "g", "y"]
 
-
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 def _hsv_mask(bgr_crop, color):
@@ -156,7 +155,21 @@ def generate_data(train_folder, out_folder, train_csv_path):
     print(f"Generated {len(records)} binary masks → {out_folder}")
 
 
+# ── Card mask extraction ─────────────────────────────────────────────────────
+
 def extract_card_masks(cards_folder, hsv_cards_dir):
+    """
+    Extract per‑colour binary masks from isolated card images.
+
+    Parameters
+    ----------
+    cards_folder  : folder of individual card images (e.g., r_5.png, wild.png).
+    hsv_cards_dir : where to save the extracted masks.
+
+    Returns
+    -------
+    dict  mapping card_name → (color, mask_array)
+    """
     cards_folder  = Path(cards_folder)
     hsv_cards_dir = Path(hsv_cards_dir)
     hsv_cards_dir.mkdir(parents=True, exist_ok=True)
@@ -178,7 +191,10 @@ def extract_card_masks(cards_folder, hsv_cards_dir):
                 card_masks[f"{name}_{color}"] = (color, mask)
         else:
             # Coloured card: only its own colour channel
-            color = name.split("_")[0]
+            parts = name.split("_", 1)
+            if len(parts) < 2:
+                continue
+            color = parts[0]
             if color not in COLOR_RANGES:
                 continue
             mask = _hsv_mask(img, color)
@@ -188,25 +204,24 @@ def extract_card_masks(cards_folder, hsv_cards_dir):
     print(f"Extracted {len(card_masks)} card masks → {hsv_cards_dir}")
     return card_masks
 
-# ── generate_synthetic ────────────────────────────────────────────────────────
 
-def generate_synthetic(cards_folder, real_masks_folder, real_df, out_folder, n_per_kind, hsv_cards_dir=None):
+# ── Synthetic data generation ─────────────────────────────────────────────────
+
+def generate_synthetic(cards_folder, real_masks_folder, real_df, out_folder,
+                       n_per_kind, hsv_cards_dir=None, balance=True):
     """
     Build synthetic binary masks by pasting isolated card masks onto real backgrounds.
 
-    Kinds map to target card counts:
-        SINGLE → 1 card   (background from EMPTY pool)
-        DOUBLE → 2 cards  (background from SINGLE pool)
-        TRIPLE → 3 cards  (background from DOUBLE pool)
-
     Parameters
     ----------
-    cards_folder      : folder of isolated card images (one card per image,
-                        stem = card name, e.g. "r_5.png", "wild.png")
-    real_masks_folder : folder produced by generate_data
-    real_df           : m_labels.csv loaded as a DataFrame
-    out_folder        : where synthetic masks + synthetic.csv are written
+    cards_folder      : folder of isolated card images.
+    real_masks_folder : folder containing real binary masks (from generate_data).
+    real_df           : DataFrame loaded from m_labels.csv.
+    out_folder        : where synthetic masks + synthetic.csv are written.
     n_per_kind        : dict e.g. {"SINGLE": 1500, "DOUBLE": 800, "TRIPLE": 400}
+    hsv_cards_dir     : folder for extracted card masks (default: out_folder/hsv_cards).
+    balance           : if True, sample card types inversely proportional to real
+                        dataset frequency (balance classes). If False, uniform random.
     """
     cards_folder      = Path(cards_folder)
     real_masks_folder = Path(real_masks_folder)
@@ -215,31 +230,69 @@ def generate_synthetic(cards_folder, real_masks_folder, real_df, out_folder, n_p
 
     TARGET = {"SINGLE": 1, "DOUBLE": 2, "TRIPLE": 3}
 
-    # 1. Build isolated card masks from the cards folder
-    #    card_masks: {card_name: (color_str, binary_mask)}
-    #    For coloured cards the mask is colour-specific; for wilds it's the union.
-    card_masks = {}   # card_name → (color, np.ndarray)
-    card_masks = extract_card_masks(cards_folder, hsv_cards_dir/"hsv_cards")
+    # 1. Extract card masks
+    if hsv_cards_dir is None:
+        hsv_cards_dir = out_folder / "hsv_cards"
+    card_masks = extract_card_masks(cards_folder, hsv_cards_dir)
 
     if not card_masks:
-        print("[Warning] No card masks found in cards_folder – aborting synthetic generation.")
+        print("[Warning] No card masks found – aborting.")
         return
 
     # 2. Build background pools: count → [(path, [existing_type_labels])]
     bg_pools = {0: [], 1: [], 2: []}
     for _, row in real_df.iterrows():
-        lbl            = str(row["m_label"])
-        existing       = [] if lbl == "EMPTY" else lbl.split(";")
-        c              = len(existing)
+        lbl      = str(row["m_label"])
+        existing = [] if lbl == "EMPTY" else lbl.split(";")
+        c        = len(existing)
         if c in bg_pools:
             bg_pools[c].append((real_masks_folder / row["filename"], existing))
 
     for k in bg_pools:
         if not bg_pools[k]:
-            print(f"[Warning] Pool for {k}-card backgrounds is empty – using black fallback.")
+            print(f"[Warning] Pool for {k}-card backgrounds empty – using black fallback.")
             bg_pools[k].append((None, []))
 
-    # 3. Generate
+    # 3. Determine sampling weights for balancing
+    if balance:
+        # Count occurrences of each type in the real labels
+        type_counts = Counter()
+        for _, row in real_df.iterrows():
+            lbl = str(row["m_label"])
+            if lbl != "EMPTY":
+                for t in lbl.split(";"):
+                    type_counts[t] += 1
+        # Inverse frequency: weight = 1/(count + 1) so rare types are preferred
+        max_count = max(type_counts.values()) if type_counts else 1
+        weights = {t: (max_count / (type_counts[t] + 1)) for t in type_counts}
+        total_w = sum(weights.values())
+        prob_dist = {t: w/total_w for t, w in weights.items()}
+        card_names = list(card_masks.keys())
+        # Build list of full card names with probabilities
+        # We'll sample based on the base name (without colour suffix for wilds)
+        def _base_name(cn):
+            return cn.rsplit("_", 1)[0]  # "r_5" → "r", "wild_r" → "wild"
+        # But for balancing we need to map type to card mask keys.
+        # type: e.g., "5", "reverse", "wild". We'll map from card_masks keys
+        type_to_keys = {}
+        for cname in card_masks:
+            t = cname.split("_", 1)[1] if "_" in cname else cname  # "r_5" → "5"
+            type_to_keys.setdefault(t, []).append(cname)
+        # Create sampling list with weights
+        sample_keys = []
+        sample_weights = []
+        for t, key_list in type_to_keys.items():
+            w = prob_dist.get(t, 1.0 / len(type_to_keys))  # fallback uniform
+            sample_keys.extend(key_list)
+            sample_weights.extend([w] * len(key_list))
+        # Normalise weights
+        total = sum(sample_weights)
+        sample_weights = [sw/total for sw in sample_weights]
+    else:
+        sample_keys = list(card_masks.keys())
+        sample_weights = None  # uniform
+
+    # 4. Generate samples
     records     = []
     card_counts = Counter()
     kind_counts = Counter()
@@ -247,7 +300,7 @@ def generate_synthetic(cards_folder, real_masks_folder, real_df, out_folder, n_p
 
     for kind, n in n_per_kind.items():
         target_count = TARGET.get(kind.upper(), 1)
-        source_count = target_count - 1
+        source_count = target_count - 1  # background must have this many existing cards
 
         kind_counts[kind] += n
 
@@ -262,21 +315,25 @@ def generate_synthetic(cards_folder, real_masks_folder, real_df, out_folder, n_p
 
             chosen = existing.copy()
 
-            # Add exactly one card
-            c_name, (c_color, c_mask) = random.choice(card_list)
+            # Choose card with balancing
+            if balance and sample_weights is not None:
+                c_name = random.choices(sample_keys, weights=sample_weights, k=1)[0]
+                c_color, c_mask = card_masks[c_name]
+            else:
+                c_name, (c_color, c_mask) = random.choice(card_list)
+
             cH, cW = c_mask.shape
             px = random.randint(0, max(0, bg.shape[1] - cW))
             py = random.randint(0, max(0, bg.shape[0] - cH))
             roi = bg[py:py + cH, px:px + cW]
             roi[c_mask > 0] = 255
 
-
-            base = c_name.rsplit("_", 1)[0]
-
-            if base in ("wild", "draw_4"):
-                added_label = base
+            # Determine added label
+            if c_name.startswith("wild") or c_name.startswith("draw_4"):
+                added_label = c_name.rsplit("_", 1)[0]  # "wild" or "draw_4"
             else:
-                added_label = c_name.split("_", 1)[1]
+                parts = c_name.split("_", 1)
+                added_label = parts[1]  # e.g., "5"
 
             chosen.append(added_label)
             card_counts[added_label] += 1
@@ -285,13 +342,14 @@ def generate_synthetic(cards_folder, real_masks_folder, real_df, out_folder, n_p
             cv2.imwrite(str(out_folder / fname), bg)
             records.append({"filename": fname, "m_label": ";".join(chosen)})
 
+    # 5. Save metadata
     pd.DataFrame(records).to_csv(out_folder / "synthetic.csv", index=False)
     print(f"Generated {sum(n_per_kind.values())} synthetic masks → {out_folder}")
 
-    # 4. Distribution plot
+    # 6. Plots
     fig, axes = plt.subplots(1, 2, figsize=(12, 4))
     axes[0].bar(card_counts.keys(), card_counts.values())
-    axes[0].set_title("Added-card type distribution")
+    axes[0].set_title("Added‑card type distribution")
     axes[0].tick_params(axis="x", rotation=45)
     axes[1].bar(kind_counts.keys(), kind_counts.values())
     axes[1].set_title("Layout kind distribution")
