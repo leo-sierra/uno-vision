@@ -13,7 +13,7 @@ from torch.utils.data import Dataset, DataLoader
 from torchvision import transforms
 from PIL import Image
 
-from data import COLORS, ZONES, ROTATE, crop_image, _hsv_mask
+from V12.data import COLORS, ZONES, ROTATE, crop_image, _hsv_mask
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 
