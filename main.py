@@ -16,8 +16,8 @@ from pathlib import Path
 import pandas as pd
 import torch
 
-from model import  generate_submission
-from player import token_searching
+from V_finale_finale_finale.src.model import  generate_submission
+from V_finale_finale_finale.src.player import token_searching
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 
@@ -42,7 +42,7 @@ def main():
     generate_submission(
         test_dir        = TEST_DIR,
         device          = DEVICE,
-        checkpoint      = f"{SAVE_PREFIX}_submission.pt",
+        checkpoint      = f"{SAVE_PREFIX}_best_f1.pt",
         threshold       = THRESHOLD,
         player_detector = token_searching,
         output_path     = SUBMISSION,

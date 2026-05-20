@@ -74,7 +74,7 @@ ROTATE = {
 COLORS = list(COLOR_RANGES.keys())   # ["r", "b", "g", "y"]
 
 # Image-ID prefixes that correspond to noisy (patterned) backgrounds.
-DEFAULT_NOISY_PREFIXES = ("0009",)
+DEFAULT_NOISY_PREFIXES = ("L0009",)
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -371,83 +371,3 @@ def generate_synthetic(cards_folder, crops_folder, crops_df, out_folder,
 
     pd.DataFrame(records).to_csv(out_folder / "synthetic.csv", index=False)
     print(f"Generated {len(records)} synthetic masks -> {out_folder}")
-
-
-# ── Preview helpers ───────────────────────────────────────────────────────────
-
-def preview_masking(img_path, zones=None):
-    """
-    Show, for each zone of a single full game frame:
-        left  -> colour composite of the 4 channel masks
-        right -> the original (cropped) BGR zone
-    """
-    img = cv2.imread(str(img_path))
-    if img is None:
-        print(f"[Warning] Cannot read {img_path}")
-        return
-
-    if zones is None:
-        zones = list(ZONES.keys())
-
-    fig, axes = plt.subplots(len(zones), 2, figsize=(10, 3 * len(zones)))
-    if len(zones) == 1:
-        axes = [axes]
-
-    for row, zone in zip(axes, zones):
-        crop = _zone_crop(img, zone)
-        if crop.size == 0:
-            continue
-        masks     = {c: _hsv_mask(crop, c) for c in COLORS}
-        composite = _color_composite(masks)
-
-        row[0].imshow(cv2.cvtColor(composite, cv2.COLOR_BGR2RGB))
-        row[0].set_title(f"masked: {zone}")
-        row[0].axis("off")
-
-        row[1].imshow(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB))
-        row[1].set_title(f"original: {zone}")
-        row[1].axis("off")
-
-    plt.suptitle(f"HSV colour masking - {Path(img_path).name}")
-    plt.tight_layout()
-    plt.show()
-
-
-def preview_data(csv_path, img_dir, n=4):
-    """Show `n` random real binary masks with their label."""
-    df = pd.read_csv(csv_path)
-    df = df.sample(min(n, len(df)))
-    img_dir = Path(img_dir)
-
-    fig, axes = plt.subplots(1, len(df), figsize=(4 * len(df), 4))
-    if len(df) == 1:
-        axes = [axes]
-    for ax, (_, row) in zip(axes, df.iterrows()):
-        img = cv2.imread(str(img_dir / row["filename"]), cv2.IMREAD_GRAYSCALE)
-        ax.imshow(img, cmap="gray")
-        ax.set_title(f"{row.get('color','?')}_{row.get('zone','?')}\n{row['m_label']}",
-                     fontsize=8)
-        ax.axis("off")
-    plt.suptitle("Real binary masks")
-    plt.tight_layout()
-    plt.show()
-
-
-def preview_synthetic(csv_path, img_dir, n=4):
-    """Show `n` random synthetic masks with their labels."""
-    df = pd.read_csv(csv_path)
-    df = df.sample(min(n, len(df)))
-    img_dir = Path(img_dir)
-
-    fig, axes = plt.subplots(1, len(df), figsize=(4 * len(df), 4))
-    if len(df) == 1:
-        axes = [axes]
-    for ax, (_, row) in zip(axes, df.iterrows()):
-        img = cv2.imread(str(img_dir / row["filename"]), cv2.IMREAD_GRAYSCALE)
-        ax.imshow(img, cmap="gray")
-        title = f"{row.get('kind','?')} / {row.get('color','?')}\n{row['m_label']}"
-        ax.set_title(title, fontsize=8)
-        ax.axis("off")
-    plt.suptitle("Synthetic binary masks")
-    plt.tight_layout()
-    plt.show()

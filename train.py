@@ -16,9 +16,9 @@ from pathlib import Path
 import pandas as pd
 import torch
 
-from data import generate_synthetic, save_zone_crops
-from model import train, generate_submission
-from player import token_searching
+from V_finale_finale_finale.src.data import generate_synthetic, save_zone_crops
+from V_finale_finale_finale.src.model import train, generate_submission
+from V_finale_finale_finale.src.player import token_searching
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 
@@ -33,7 +33,7 @@ OUT_SYNTH   = DATA_ROOT / "hsv/masks_synth"     # produced by generate_synthetic
 
 SUBMISSION  = "submission.csv"
 SAVE_PREFIX = "type_net"
-DEFAULT_NOISY_PREFIXES = "L10009"
+DEFAULT_NOISY_PREFIXES = ("L10009",)
 
 
 # ── Hyper-parameters ──────────────────────────────────────────────────────────
@@ -41,7 +41,7 @@ DEFAULT_NOISY_PREFIXES = "L10009"
 N_PER_KIND  = {"SINGLE": 1000, "SINGLE_NOISE": 500,
                     "DOUBLE": 600, "DOUBLE_NOISE": 300,
                     "TRIPLE": 300, "TRIPLE_NOISE": 150}
-EPOCHS      = 2
+EPOCHS      = 100
 BATCH_SIZE  = 128
 LR          = 3e-3
 PATIENCE    = 20
@@ -55,8 +55,9 @@ def main():
     print("Device:", DEVICE)
     torch.backends.cudnn.enabled = False
 
-    #save_zone_crops(TRAIN_DIR, OUT_CROPS, TRAIN_CSV,
-    #                 noisy_prefixes=DEFAULT_NOISY_PREFIXES)
+    # 1. crops zones ---------------------------------------------------------
+    save_zone_crops(TRAIN_DIR, OUT_CROPS, TRAIN_CSV,
+                     noisy_prefixes=DEFAULT_NOISY_PREFIXES)
 
     # 2. Synthetic dataset ---------------------------------------------------
     print("\nGenerating synthetic dataset...")
