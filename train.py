@@ -16,20 +16,20 @@ from pathlib import Path
 import pandas as pd
 import torch
 
-from V_finale_finale_finale.src.data import generate_synthetic, save_zone_crops
-from V_finale_finale_finale.src.model import train, generate_submission
-from V_finale_finale_finale.src.player import token_searching
+from src.data import generate_synthetic, save_zone_crops
+from src.model import train, generate_submission
+from src.player import token_searching
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 
-DATA_ROOT   = Path("data")
-TRAIN_DIR   = DATA_ROOT / "train_images"        # raw training images (jpg)
-TEST_DIR    = DATA_ROOT / "test_images"         # raw test images   (jpg)
-TRAIN_CSV   = DATA_ROOT / "train.csv"
-OUT_CROPS   = DATA_ROOT / "zone_crops"
-CARDS_DIR   = DATA_ROOT / "crops/cards"
 
-OUT_SYNTH   = DATA_ROOT / "hsv/masks_synth"     # produced by generate_synthetic
+TRAIN_DIR   = Path("train_images")       # raw training images (jpg)
+TEST_DIR    = Path("test_images")         # raw test images   (jpg)
+TRAIN_CSV   = Path("train.csv")
+OUT_CROPS   = Path("zone_crops")
+CARDS_DIR   = Path("crops")
+
+OUT_SYNTH   = Path("hsv_data")     # produced by generate_synthetic
 
 SUBMISSION  = "submission.csv"
 SAVE_PREFIX = "type_net"

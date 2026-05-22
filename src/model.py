@@ -27,7 +27,7 @@ from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms
 
-from data import COLORS, ROTATE, ZONES, _hsv_mask, _zone_crop
+from src.data import COLORS, ROTATE, ZONES, _hsv_mask, _zone_crop
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 

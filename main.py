@@ -16,13 +16,12 @@ from pathlib import Path
 import pandas as pd
 import torch
 
-from V_finale_finale_finale.src.model import  generate_submission
-from V_finale_finale_finale.src.player import token_searching
+from src.model import  generate_submission
+from src.player import token_searching
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 
-DATA_ROOT   = Path("data")
-TEST_DIR    = DATA_ROOT / "test_images"         # raw test images   (jpg)
+TEST_DIR    = Path("test_images")         # raw test images   (jpg)
 
 SUBMISSION  = "submission.csv"
 SAVE_PREFIX = "type_net"

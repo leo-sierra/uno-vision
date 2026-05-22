@@ -14,7 +14,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms
 
-from V_finale_finale_finale.src.data import COLOR_BGR
+from src.data import COLOR_BGR
 
 
 COLOR_RANGES = {
