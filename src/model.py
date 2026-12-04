@@ -108,7 +108,7 @@ class TypeNet(nn.Module):
         -> global avg pool -> linear NUM_TYPES.
 
     Single-channel input (binary mask), multi-label logits output.
-    ~3.5 M parameters.
+    ~2.8 M parameters.
     """
 
     def __init__(self):
